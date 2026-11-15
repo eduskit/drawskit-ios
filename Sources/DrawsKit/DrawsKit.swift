@@ -3,7 +3,7 @@ import UIKit
 
 /// DrawsKit 互动白板 SDK（iOS）— 公开 API 薄封装，业务逻辑在 Rust 引擎。
 public final class DrawsKit {
-    public static let SDK_VERSION = "0.2.3"
+    public static let SDK_VERSION = "0.2.4"
 
     public static let EVENT = DrawsKitConstants.EVENT.self
     public static let ToolType = DrawsKitConstants.ToolType.self
@@ -110,6 +110,8 @@ public final class DrawsKit {
     public func getSyncTime() -> Int { engine.getSyncTime() }
     public func setSyncFps(_ fps: Int) { engine.setSyncFps(fps) }
     public func isDataSyncEnable() -> Bool { engine.isDataSyncEnable() }
+    public func suspendCollaboration() { engine.suspendCollaboration() }
+
     public func setDataSyncEnable(_ enable: Bool) { engine.setDataSyncEnable(enable) }
 
     public func getPendingSyncOpsCount() -> Int { engine.getPendingSyncOpsCount() }

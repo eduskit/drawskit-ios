@@ -152,6 +152,12 @@ final class SyncCoordinator {
 
     func isDataSyncEnable() -> Bool { dataSyncEnable }
 
+    func suspendCollaboration() {
+        dataSyncEnable = false
+        sendCollaborationEnabled(false)
+        executeLiveRuntimeEvent(["type": "suspend"])
+    }
+
     func setDataSyncEnable(_ enable: Bool) {
         dataSyncEnable = enable
         executeLiveRuntimeEvent([

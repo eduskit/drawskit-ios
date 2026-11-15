@@ -174,7 +174,8 @@ final class DrawsKitEngine {
         cursorController.attach(to: drawsKitView)
         recreateCoursewareHost(boardRoot: root, drawsKitView: drawsKitView)
         if bootstrapped {
-            send(PlatformEvents.simple("surface_created"))
+            if collaborationSuspended { syncCoordinator?.suspendCollaboration(); return }
+        send(PlatformEvents.simple("surface_created"))
         } else {
             bootstrapIfNeeded()
         }
@@ -279,7 +280,7 @@ final class DrawsKitEngine {
     }
 
     private func applyDrawPermission() {
-        drawEnabled = historyReady && serverCanDraw && requestedDrawEnabled
+        drawEnabled = !collaborationSuspended && historyReady && serverCanDraw && requestedDrawEnabled
         cursorController.setDrawEnabled(drawEnabled)
     }
 
@@ -366,7 +367,9 @@ final class DrawsKitEngine {
                     reporter?.enqueue(event)
                 }
 
+                if self.collaborationSuspended { return }
                 let session = try roomApi.fetchSession()
+                if self.collaborationSuspended { return }
                 let mismatched: String? = {
                     if session.appId != self.initParams.appid.trimmingCharacters(in: .whitespacesAndNewlines) {
                         return "appid"
@@ -410,6 +413,7 @@ final class DrawsKitEngine {
                     dataSyncEnable: dataSyncEnable
                 )
 
+                if self.collaborationSuspended { self.syncCoordinator?.suspendCollaboration(); return }
                 guard let coordinator = self.syncCoordinator, coordinator.loadInitialHistory() else {
                     throw NSError(
                         domain: "DrawsKit",
@@ -855,7 +859,38 @@ final class DrawsKitEngine {
     func getSyncTime() -> Int { syncCoordinator?.getSyncTime() ?? 0 }
     func setSyncFps(_ fps: Int) { syncCoordinator?.setSyncFps(fps) }
     func isDataSyncEnable() -> Bool { syncCoordinator?.isDataSyncEnable() ?? true }
-    func setDataSyncEnable(_ enable: Bool) { syncCoordinator?.setDataSyncEnable(enable) }
+    private let collaborationLock = NSLock()
+    private var suspended = false
+    private var collaborationSuspended: Bool {
+        collaborationLock.lock()
+        defer { collaborationLock.unlock() }
+        return suspended
+    }
+    func suspendCollaboration() {
+        collaborationLock.lock()
+        suspended = true
+        collaborationLock.unlock()
+        setDrawEnable(false)
+        imBridge?.destroy(); imBridge = nil
+        actionReporter?.destroy(); actionReporter = nil
+        let stopMedia = {
+            self.mediaSync.destroy()
+            self.mediaHost?.destroy(); self.mediaHost = nil
+            self.coursewareHost?.destroy(); self.coursewareHost = nil
+        }
+        if Thread.isMainThread {
+            stopMedia()
+            DispatchQueue.global(qos: .userInitiated).async { self.syncCoordinator?.suspendCollaboration() }
+        } else {
+            DispatchQueue.main.sync(execute: stopMedia)
+            syncCoordinator?.suspendCollaboration()
+        }
+    }
+
+    func setDataSyncEnable(_ enable: Bool) {
+        guard !collaborationSuspended else { return }
+        syncCoordinator?.setDataSyncEnable(enable)
+    }
 
     func getPendingSyncOpsCount() -> Int { syncCoordinator?.getPendingSyncOpsCount() ?? 0 }
 
