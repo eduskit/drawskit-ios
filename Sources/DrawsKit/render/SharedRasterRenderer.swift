@@ -39,6 +39,7 @@ final class SharedRasterRenderer {
     private let vectorRasterGenerationLock = NSLock()
     private let prepareLock = NSLock()
     private var pendingFrame: [String: Any]?
+    private var pendingPreview: [String: Any]?
     private var prepareRunning = false
     private var destroyed = false
     private var didLogRasterDiagnostic = false
@@ -120,6 +121,13 @@ final class SharedRasterRenderer {
             let boardScale = CGFloat(viewport.double("scale", default: 100) / 100)
             let offsetX = CGFloat(viewport.double("offset_x"))
             let offsetY = CGFloat(viewport.double("offset_y"))
+            // This offscreen bitmap uses Core Graphics' bottom-left origin.
+            // Grid coordinates use the same top-left screen space as the Rust
+            // ink packet. Flip only their CGContext replay, once, before the
+            // final CGImage -> UIKit presentation conversion.
+            context.saveGState()
+            context.translateBy(x: 0, y: height)
+            context.scaleBy(x: 1, y: -1)
             context.setFillColor(DotGrid.dotColor.cgColor)
             DotGrid.forEachScreenPoint(
                 width: width,
@@ -131,6 +139,7 @@ final class SharedRasterRenderer {
                 let r = DotGrid.radiusPx
                 context.fillEllipse(in: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2))
             }
+            context.restoreGState()
         }
 
         context.saveGState()
@@ -214,9 +223,18 @@ final class SharedRasterRenderer {
             prepareLock.unlock()
             return
         }
-        // Keep at most one not-yet-started frame. The in-flight frame may still
-        // publish, preventing continuous pointer input from starving rendering.
+        // Shared policy preserves a pending committed scene under preview
+        // pressure. This queue runs before rasterization, never in draw(_:).
+        guard NativeEngine.shouldReplacePendingRenderFrame(
+            pendingCommitted: pendingFrame.map { $0.string("render_message_type") != RenderDefaults.renderMessageTransient } ?? false,
+            incomingTransient: frame.string("render_message_type") == RenderDefaults.renderMessageTransient
+        ) else {
+            pendingPreview = frame
+            prepareLock.unlock()
+            return
+        }
         pendingFrame = frame
+        pendingPreview = nil
         let shouldStart = !prepareRunning
         if shouldStart { prepareRunning = true }
         prepareLock.unlock()
@@ -229,7 +247,8 @@ final class SharedRasterRenderer {
         while true {
             prepareLock.lock()
             let frame = pendingFrame
-            pendingFrame = nil
+            pendingFrame = pendingPreview
+            pendingPreview = nil
             if frame == nil || destroyed {
                 prepareRunning = false
                 prepareLock.unlock()
@@ -370,6 +389,7 @@ final class SharedRasterRenderer {
         prepareLock.lock()
         destroyed = true
         pendingFrame = nil
+        pendingPreview = nil
         _ = nextVectorRasterGeneration()
         prepareLock.unlock()
         preparedPacket = nil

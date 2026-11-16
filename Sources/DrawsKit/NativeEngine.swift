@@ -99,6 +99,9 @@ private func wb_render_frame_rgba(
 @_silgen_name("wb_render_frame_rgba_free")
 private func wb_render_frame_rgba_free(_ bytes: UnsafeMutablePointer<UInt8>?, _ len: Int)
 
+@_silgen_name("wb_render_should_replace_pending_frame")
+private func wb_render_should_replace_pending_frame(_ pendingCommitted: UInt8, _ incomingTransient: UInt8) -> UInt8
+
 typealias WbLogCallback = @convention(c) (UnsafePointer<CChar>?, Int) -> Void
 
 private enum LogDispatch {
@@ -297,6 +300,10 @@ public enum NativeEngine {
         guard let pointer, length > 0 else { return nil }
         defer { wb_render_frame_png_free(pointer, length) }
         return Data(bytes: pointer, count: length)
+    }
+
+    static func shouldReplacePendingRenderFrame(pendingCommitted: Bool, incomingTransient: Bool) -> Bool {
+        wb_render_should_replace_pending_frame(pendingCommitted ? 1 : 0, incomingTransient ? 1 : 0) != 0
     }
 
     public struct VectorRasterPacket {
