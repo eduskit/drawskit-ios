@@ -5,6 +5,7 @@ public final class DrawsKitView: UIView {
     private weak var engine: DrawsKitEngine?
     private var pinchLastScale: CGFloat = 1
     private var webViewCoursewareActive = false
+    private var nativeMediaActive = false
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -34,8 +35,19 @@ public final class DrawsKitView: UIView {
     func setWebViewCoursewareActive(_ active: Bool) {
         guard webViewCoursewareActive != active else { return }
         webViewCoursewareActive = active
-        backgroundColor = active ? .clear : .white
-        isOpaque = !active
+        updateUnderlayOpacity()
+    }
+
+    func setNativeMediaActive(_ active: Bool) {
+        guard nativeMediaActive != active else { return }
+        nativeMediaActive = active
+        updateUnderlayOpacity()
+    }
+
+    private func updateUnderlayOpacity() {
+        let transparent = webViewCoursewareActive || nativeMediaActive
+        backgroundColor = transparent ? .clear : .white
+        isOpaque = !transparent
         setNeedsDisplay()
     }
 
@@ -50,7 +62,7 @@ public final class DrawsKitView: UIView {
 
     public override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        if !webViewCoursewareActive {
+        if !webViewCoursewareActive && !nativeMediaActive {
             ctx.setFillColor(UIColor.white.cgColor)
             ctx.fill(rect)
         }

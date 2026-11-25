@@ -183,6 +183,48 @@ final class SyncCoordinator {
 
     func getPendingSyncOpsCount() -> Int { pendingAck.count }
 
+    private func orderedDocumentWork<T>(_ run: @escaping () throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
+        coordinationQueue.async {
+            self.liveStrokePruneLock.lock()
+            let result = Result { () throws -> T in
+                guard !self.destroyed, !self.tearingDown else { throw NSError(domain:"DrawsKit", code:22) }
+                return try run()
+            }
+            self.liveStrokePruneLock.unlock()
+            completion(result)
+        }
+    }
+
+    /// Internal Room owner port. Completion stays on the coordinator worker.
+    /// Caller must fence its reader scope and wait for pending_ops == 0 before import.
+    func claimOrderedDocumentDelivery(completion: @escaping (Result<SyncRuntime.DocumentDeliveryState, Error>) -> Void) {
+        orderedDocumentWork({
+            guard try self.syncRuntime.documentDeliveryState().active else {
+                throw NSError(domain:"DrawsKit", code:22, userInfo:[NSLocalizedDescriptionKey:"ordered_documents_unavailable"])
+            }
+            self.executeRuntimeCommands(self.syncRuntime.handle(["type":"claim_ordered_documents"]))
+            let state = try self.syncRuntime.documentDeliveryState()
+            guard state.ordered_owned else { throw NSError(domain:"DrawsKit", code:22) }
+            return state
+        }, completion: completion)
+    }
+
+    /// Only a cursor read from the current ordered Engine is a valid receipt.
+    func noteOrderedDocumentsApplied(_ serverSeq: UInt64, completion: @escaping (Result<Bool, Error>) -> Void) {
+        orderedDocumentWork({
+            let commands = self.syncRuntime.handle(["type":"ordered_documents_applied", "server_seq":serverSeq])
+            self.executeRuntimeCommands(commands)
+            guard !commands.contains(where: { $0["type"] as? String == "warn" }) else { throw NSError(domain:"DrawsKit", code:22) }
+            return try self.syncRuntime.documentDeliveryState().history_ready
+        }, completion: completion)
+    }
+
+    /// Check facts in Rust; missing/currently closed capability never permits old I/O.
+    private func legacyDocumentDeliveryAllowed() -> Bool {
+        guard !destroyed, !tearingDown else { return false }
+        return (try? syncRuntime.documentDeliveryState().legacy_allowed) == true
+    }
+
     func clearLocalSyncOutbox() {
         executeRuntimeCommands(syncRuntime.handle(["type": "clear_local_persistence"]))
     }
@@ -257,6 +299,10 @@ final class SyncCoordinator {
 
     /// Keep Rust timer state and its host timer effects atomic with prune callbacks.
     private func executeLiveRuntimeEvent(_ event: [String: Any]) {
+        if Thread.isMainThread {
+            coordinationQueue.async { self.executeLiveRuntimeEvent(event) }
+            return
+        }
         liveStrokePruneLock.lock()
         defer { liveStrokePruneLock.unlock() }
         guard !destroyed else { return }
@@ -695,9 +741,10 @@ final class SyncCoordinator {
         defer { reloadInProgress = false }
         do {
             executeRuntimeCommands(syncRuntime.handle(["type": "load_local_persistence"]))
+            guard legacyDocumentDeliveryAllowed() else { return false }
             let bootstrap = try fetchBootstrapForJoin()
             if let bootstrap {
-                self.bootstrap(bootstrap)
+                guard self.bootstrap(bootstrap) else { return false }
                 log?.action(
                     "sync.history.load",
                     phase: "ok",
@@ -709,7 +756,7 @@ final class SyncCoordinator {
                     ]
                 )
             } else {
-                completeHistorySync(Int64(Date().timeIntervalSince1970 * 1000))
+                guard completeHistorySync(Int64(Date().timeIntervalSince1970 * 1000)) else { return false }
                 log?.action(
                     "sync.history.load",
                     phase: "ok",
@@ -746,6 +793,7 @@ final class SyncCoordinator {
         // Export and native teardown stay on this serial queue so they cannot
         // race DrawsKitEngine releasing the FFI handle, and JSON stays off main.
         coordinationQueue.async {
+            self.liveStrokePruneLock.lock(); defer { self.liveStrokePruneLock.unlock() }
             if self.destroyed {
                 onComplete?()
                 return
@@ -760,9 +808,15 @@ final class SyncCoordinator {
     }
 
     private func loadLocalCheckpoint() throws {
+        if Thread.isMainThread {
+            coordinationQueue.async { try? self.loadLocalCheckpoint() }
+            return
+        }
         guard let checkpointStore, let importWorkspace else { return }
         guard let saved = try checkpointStore.load(roomId: roomId, clientId: clientId),
               let workspace = JSONCodec.parseObject(saved.workspaceJson) else { return }
+        liveStrokePruneLock.lock(); defer { liveStrokePruneLock.unlock() }
+        guard legacyDocumentDeliveryAllowed() else { return }
         importWorkspace(workspace)
         localCheckpointSeq = saved.localCheckpointSeq
         if let checkpointSeq = (workspace["checkpoint_seq"] as? NSNumber)?.int64Value,
@@ -883,8 +937,13 @@ final class SyncCoordinator {
         warn(DrawsKitConstants.WarningCode.DRAWSKIT_WARNING_SYNC_DATA_PARSE_FAILED, "renderHistoryData: unsupported payload")
     }
 
-    private func bootstrap(_ state: RoomBootstrapPayload) {
+    @discardableResult
+    private func bootstrap(_ state: RoomBootstrapPayload) -> Bool {
+        if Thread.isMainThread { coordinationQueue.async { _ = self.bootstrap(state) }; return false }
+        guard legacyDocumentDeliveryAllowed() else { return false }
         let refreshedState = prepareCoursewareBootstrap(state)
+        liveStrokePruneLock.lock(); defer { liveStrokePruneLock.unlock() }
+        guard legacyDocumentDeliveryAllowed() else { return false }
         log?.action(
             "room.bootstrap",
             phase: "start",
@@ -900,7 +959,7 @@ final class SyncCoordinator {
             payload["tail"] = refreshedState.tail
         })
         seedServerSeq(refreshedState)
-        completeHistorySync(Int64(Date().timeIntervalSince1970 * 1000))
+        guard completeHistorySync(Int64(Date().timeIntervalSince1970 * 1000)) else { return false }
         log?.action(
             "room.bootstrap",
             phase: "ok",
@@ -911,6 +970,7 @@ final class SyncCoordinator {
             "type": "plan_board_prefetch",
             "workspace": refreshedState.workspace ?? [:],
         ]))
+        return true
     }
 
     private func prepareCoursewareBootstrap(
@@ -990,10 +1050,10 @@ final class SyncCoordinator {
             payload["resource_id"] = id
             payload["render_mode"] = (renderMode?.isEmpty == false)
                 ? renderMode!
-                : EngineDefaults.coursewareRenderModeStaticImage
+                : EngineDefaultsGenerated.coursewareRenderModeStaticImage
             payload["source_type"] = (sourceType?.isEmpty == false)
                 ? sourceType!
-                : EngineDefaults.coursewareSourceTypeImage
+                : EngineDefaultsGenerated.coursewareSourceTypeImage
             payload["webview_url"] = file["webview_url"] ?? NSNull()
             payload["pages"] = pages
             payload["title"] = file["title"] ?? NSNull()
@@ -1030,7 +1090,10 @@ final class SyncCoordinator {
         serverCheckpointSeq = max(serverCheckpointSeq, state.checkpointSeq)
     }
 
-    private func completeHistorySync(_ ts: Int64) {
+    @discardableResult
+    private func completeHistorySync(_ ts: Int64) -> Bool {
+        liveStrokePruneLock.lock(); defer { liveStrokePruneLock.unlock() }
+        guard legacyDocumentDeliveryAllowed() else { return false }
         syncTime = ts
         historyLoaded = true
         emitEvent(DrawsKitConstants.EVENT.DK_HISTROYDATA_SYNCCOMPLETED, [[
@@ -1038,6 +1101,7 @@ final class SyncCoordinator {
             "syncTime": syncTime,
         ]])
         log?.action("sync.history.completed", phase: "ok", result: "ok", detail: ["sync_time": ts])
+        return true
     }
 
     private static func parseEnvelope(_ data: Any) -> [String: Any]? {

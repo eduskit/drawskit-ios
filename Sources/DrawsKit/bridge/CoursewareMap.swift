@@ -3,13 +3,69 @@ import Foundation
 /// Transcode-service wire contract. See docs/protocol/courseware-manifest.md.
 let coursewareSchemaVersion = "1.0"
 
+struct MediaClip: Decodable {
+    struct Box: Decodable {
+        let x: Double
+        let y: Double
+        let width: Double
+        let height: Double
+    }
+    let rect: Box
+    let radius: Double
+}
+
 struct MediaSlot: Decodable {
-    enum CodingKeys: String, CodingKey { case mediaId = "media_id", type, url, rect, poster }
+    enum CodingKeys: String, CodingKey {
+        case mediaId = "media_id", type, url, rect, poster
+        case cornerRadius = "corner_radius"
+        case strokeWidth = "stroke_width"
+        case strokeAlign = "stroke_align"
+        case clip
+    }
     let mediaId: String
     let type: String
     let url: String
     let rect: [String: Double]
     let poster: String?
+    let cornerRadius: Double
+    let strokeWidth: Double
+    let strokeAlign: String
+    let clip: MediaClip?
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        mediaId = try values.decode(String.self, forKey: .mediaId)
+        type = try values.decode(String.self, forKey: .type)
+        url = try values.decode(String.self, forKey: .url)
+        rect = try values.decode([String: Double].self, forKey: .rect)
+        poster = try values.decodeIfPresent(String.self, forKey: .poster)
+        cornerRadius = try values.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 0
+        strokeWidth = try values.decodeIfPresent(Double.self, forKey: .strokeWidth) ?? 0
+        strokeAlign = try values.decodeIfPresent(String.self, forKey: .strokeAlign) ?? MediaDefaults.strokeAlignInside
+        clip = try values.decodeIfPresent(MediaClip.self, forKey: .clip)
+    }
+
+    init(
+        mediaId: String,
+        type: String,
+        url: String,
+        rect: [String: Double],
+        poster: String?,
+        cornerRadius: Double = 0,
+        strokeWidth: Double = 0,
+        strokeAlign: String = MediaDefaults.strokeAlignInside,
+        clip: MediaClip? = nil
+    ) {
+        self.mediaId = mediaId
+        self.type = type
+        self.url = url
+        self.rect = rect
+        self.poster = poster
+        self.cornerRadius = cornerRadius
+        self.strokeWidth = strokeWidth
+        self.strokeAlign = strokeAlign
+        self.clip = clip
+    }
 }
 
 struct CoursewarePage: Decodable {
@@ -136,7 +192,7 @@ enum CoursewareMap {
 
 enum CoursewareRead {
     static func isWebViewRenderMode(_ mode: String?) -> Bool {
-        mode == EngineDefaults.coursewareRenderModeWebview
+        mode == EngineDefaultsGenerated.coursewareRenderModeWebview
     }
 
     static func getCoursewareLayer(_ frame: [String: Any]?) -> [String: Any]? {

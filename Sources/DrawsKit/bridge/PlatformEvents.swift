@@ -130,7 +130,7 @@ enum PlatformEvents {
     static func loadCourseware(_ payload: CoursewarePayload) -> String {
         PlatformEvents.withType(PlatformEventType.loadCourseware) { event in
             event["resource_id"] = payload.fileId
-            event["render_mode"] = EngineDefaults.coursewareRenderModeStaticImage
+            event["render_mode"] = EngineDefaultsGenerated.coursewareRenderModeStaticImage
             event["source_type"] = payload.sourceType
             event["webview_url"] = NSNull()
             event["pages"] = payload.pages.map(coursewarePage)
@@ -141,7 +141,7 @@ enum PlatformEvents {
     static func loadH5Courseware(resourceId: String, url: String, title: String?) -> String {
         PlatformEvents.withType(PlatformEventType.loadCourseware) { payload in
             payload["resource_id"] = resourceId
-            payload["render_mode"] = EngineDefaults.coursewareRenderModeWebview
+            payload["render_mode"] = EngineDefaultsGenerated.coursewareRenderModeWebview
             payload["source_type"] = "h5"
             payload["webview_url"] = url
             payload["pages"] = [Any]()
@@ -190,13 +190,28 @@ enum PlatformEvents {
     }
 
     private static func mediaSlot(_ slot: MediaSlot) -> [String: Any] {
-        [
+        var payload: [String: Any] = [
             "media_id": slot.mediaId,
             "type": slot.type,
             "url": slot.url,
             "rect": slot.rect,
             "poster": slot.poster ?? NSNull(),
+            "corner_radius": slot.cornerRadius,
+            "stroke_width": slot.strokeWidth,
+            "stroke_align": slot.strokeAlign,
         ]
+        if let clip = slot.clip {
+            payload["clip"] = [
+                "rect": [
+                    "x": clip.rect.x,
+                    "y": clip.rect.y,
+                    "width": clip.rect.width,
+                    "height": clip.rect.height,
+                ],
+                "radius": clip.radius,
+            ]
+        }
+        return payload
     }
 
     static func coursewareReady(resourceId: String) -> String {

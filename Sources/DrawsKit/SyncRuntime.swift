@@ -166,6 +166,24 @@ final class SyncRuntime {
         return wb_sync_runtime_history_loaded(handle) != 0
     }
 
+    struct DocumentDeliveryState: Decodable {
+        let active: Bool
+        let legacy_allowed: Bool
+        let ordered_owned: Bool
+        let pending_ops: Int
+        let history_ready: Bool
+    }
+    func documentDeliveryState() throws -> DocumentDeliveryState {
+        let reply = handle(["type": "document_delivery_state"])
+        guard reply.count == 1, reply[0]["type"] as? String == "document_delivery_state" else {
+            throw NSError(domain:"DrawsKit", code:21, userInfo:[NSLocalizedDescriptionKey:"sync_document_delivery_state_unavailable"])
+        }
+        let data = try JSONSerialization.data(withJSONObject: reply[0])
+        let state = try JSONDecoder().decode(DocumentDeliveryState.self, from: data)
+        guard state.pending_ops >= 0 else { throw NSError(domain:"DrawsKit", code:21) }
+        return state
+    }
+
     var lastKnownServerSeq: Int64 {
         ffiLock.lock()
         defer { ffiLock.unlock() }

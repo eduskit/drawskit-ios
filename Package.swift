@@ -13,8 +13,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "WhiteboardFFI",
-            url: "https://sdk.eduskit.com/drawskit/ios/0.2.5/binary.zip",
-            checksum: "73cb4d73c30b1d266919baa5b3a93083e5cd53ab6fa4dd287d403a584e1cec95"
+            url: "https://sdk.eduskit.com/drawskit/ios/0.2.7/binary.zip",
+            checksum: "5611025bf050bf732e7a948b9fc265ca26c44a6c7d00e063c647f84b77ad7b26"
         ),
         .target(
             name: "DrawsKit",

@@ -15,11 +15,31 @@ private func wb_scene_retention_materialize_json(
 @_silgen_name("wb_engine_free_string")
 private func wb_scene_retention_free_string(_ ptr: UnsafeMutablePointer<CChar>?)
 
+@_silgen_name("wb_courseware_neighbor_indexes_json")
+private func wb_courseware_neighbor_indexes_json(
+    _ pageCount: UInt32, _ current: UInt32, _ depth: UInt32
+) -> UnsafeMutablePointer<CChar>?
+
+private func coursewareNeighborIndexes(pageCount: Int, current: Int, depth: Int) -> [Int] {
+    guard pageCount > 0, current >= 0, depth > 0,
+          let raw = wb_courseware_neighbor_indexes_json(UInt32(pageCount), UInt32(current), UInt32(depth))
+    else { return [] }
+    defer { wb_scene_retention_free_string(raw) }
+    guard let data = String(cString: raw).data(using: .utf8),
+          let indexes = try? JSONSerialization.jsonObject(with: data) as? [NSNumber] else { return [] }
+    return indexes.map(\.intValue)
+}
+
 final class SharedRasterRenderer {
     private weak var host: UIView?
     private let imageCache: ImageCache
     private let onSceneGap: (_ expectedVersion: Int, _ receivedBaseVersion: Int) -> Void
     private let preloadDepth: Int
+    /// Main-thread notice after a packet is published. Not invoked from `draw(_:)`.
+    var onPresentedPacket: ((CGSize) -> Void)?
+    private let exposureLock = NSLock()
+    /// Punch the video slot only after a native frame is actually on screen.
+    private var coursewareVideoExposed = false
     private var dpr: CGFloat = 1
     private var retentionHandle: OpaquePointer? = wb_scene_retention_create()
     private var acknowledgedCoursewareUrls = Set<String>()
@@ -177,6 +197,15 @@ final class SharedRasterRenderer {
                         boardScale: boardScale,
                         frame: frame
                     )
+                    if let data = layer.dict("data") {
+                        // Empty/missing static pages still need native video
+                        // holes. Clear before shapes and the shared ink packet.
+                        CoursewareMediaHoles.clear(
+                            in: context,
+                            layer: data,
+                            exposed: coursewareVideoIsExposed()
+                        )
+                    }
                 case "shapes":
                     if let shapes = layer["shapes"] as? [Any] {
                         for shapeItem in shapes {
@@ -304,6 +333,7 @@ final class SharedRasterRenderer {
                     bounds: bounds,
                     displayScale: scale
                 )
+                self.onPresentedPacket?(bounds.size)
                 self.host?.setNeedsDisplay()
             }
             return
@@ -336,8 +366,21 @@ final class SharedRasterRenderer {
                 displayScale: scale
             )
             self.transientPacket = nil
+            self.onPresentedPacket?(bounds.size)
             self.host?.setNeedsDisplay()
         }
+    }
+
+    func setCoursewareVideoExposed(_ exposed: Bool) {
+        exposureLock.lock()
+        coursewareVideoExposed = exposed
+        exposureLock.unlock()
+    }
+
+    private func coursewareVideoIsExposed() -> Bool {
+        exposureLock.lock()
+        defer { exposureLock.unlock() }
+        return coursewareVideoExposed
     }
 
     /// Logical viewport of the bitmap currently on screen. Committed packet first.
@@ -603,8 +646,7 @@ final class SharedRasterRenderer {
         // would target the thread's current UIKit context, which is nil here.
         // Packet replay applies the UIKit/CGImage coordinate conversion once.
         guard let cgImage = image.cgImage else { return }
-        context.draw(cgImage, in: rect)
-        punchCoursewareMediaSlots(in: context, page: page, translateX: translateX, translateY: translateY, scale: scale)
+        CoursewareBitmapDraw.image(cgImage, in: rect, context: context)
         if isSvg {
             if sharp {
                 prefetchNeighborPages(frame: frame, layer: layer, full: full, preview: preview)
@@ -680,10 +722,8 @@ final class SharedRasterRenderer {
         guard !urls.isEmpty else { return }
         let index = layer.int("page_index")
         let current = layer.string("image_url")
-        let offsets = preloadDepth == 1 ? [1] : [1, -1, 2]
         var neighbors: [String] = []
-        for offset in offsets {
-            let neighborIndex = index + offset
+        for neighborIndex in coursewareNeighborIndexes(pageCount: urls.count, current: index, depth: preloadDepth) {
             guard urls.indices.contains(neighborIndex) else { continue }
             let neighbor = urls[neighborIndex]
             if !neighbor.isEmpty && neighbor != current {
@@ -713,28 +753,7 @@ final class SharedRasterRenderer {
             width: bounds.double("width"),
             height: bounds.double("height")
         )
-        context.draw(cgImage, in: rect)
+        CoursewareBitmapDraw.image(cgImage, in: rect, context: context)
     }
 
-    private func punchCoursewareMediaSlots(
-        in context: CGContext,
-        page: [String: Any]?,
-        translateX: CGFloat,
-        translateY: CGFloat,
-        scale: CGFloat
-    ) {
-        let media = page?["media"] as? [[String: Any]] ?? []
-        guard !media.isEmpty else { return }
-        context.saveGState()
-        context.setBlendMode(.destinationOut)
-        context.setFillColor(UIColor.black.cgColor)
-        for slot in media {
-            let x = translateX + CGFloat(slot.double("x")) * scale
-            let y = translateY + CGFloat(slot.double("y")) * scale
-            let w = CGFloat(slot.double("width")) * scale
-            let h = CGFloat(slot.double("height")) * scale
-            context.fill(CGRect(x: x, y: y, width: w, height: h))
-        }
-        context.restoreGState()
-    }
 }

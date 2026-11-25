@@ -3,7 +3,7 @@ import UIKit
 
 /// DrawsKit 互动白板 SDK（iOS）— 公开 API 薄封装，业务逻辑在 Rust 引擎。
 public final class DrawsKit {
-    public static let SDK_VERSION = "0.2.5"
+    public static let SDK_VERSION = "0.2.7"
 
     public static let EVENT = DrawsKitConstants.EVENT.self
     public static let ToolType = DrawsKitConstants.ToolType.self
@@ -94,23 +94,17 @@ public final class DrawsKit {
 
     /// 课堂媒体时钟。`displayedMs` 为空时回到原有的到达抖动缓冲。
     public func setMediaClock(serverMs: UInt64, localMs: UInt64, displayedMs: UInt64?) {
-        var event: [String: Any] = [
-            "type": "set_media_clock",
-            "server_ms": serverMs,
-            "local_ms": localMs,
-        ]
-        if let displayedMs { event["displayed_ms"] = displayedMs }
-        guard let data = try? JSONSerialization.data(withJSONObject: event),
-              let json = String(data: data, encoding: .utf8) else { return }
-        engine.send(json)
+        engine.setMediaClock(server: serverMs, local: localMs, displayed: displayedMs)
     }
+    /// Forward the original SDK clock sample; all encoding/validation runs on the engine worker.
+    public func setMediaClockObservation(_ payloadJson: String) { engine.setMediaClockObservation(payloadJson) }
     public func addAckData(_ data: Any) { engine.addAckData(data) }
     public func syncAndReload() { engine.syncAndReload() }
     public func renderHistoryData(_ data: Any) { engine.renderHistoryData(data) }
     public func getSyncTime() -> Int { engine.getSyncTime() }
     public func setSyncFps(_ fps: Int) { engine.setSyncFps(fps) }
     public func isDataSyncEnable() -> Bool { engine.isDataSyncEnable() }
-    public func suspendCollaboration() { engine.suspendCollaboration() }
+    public func suspendCollaboration(completion: @escaping () -> Void = {}) { engine.suspendCollaboration(completion:completion) }
 
     public func setDataSyncEnable(_ enable: Bool) { engine.setDataSyncEnable(enable) }
 
@@ -329,6 +323,31 @@ public final class DrawsKit {
     public func enableMultiTouch(_ enable: Bool) { Self.todo("enableMultiTouch") }
     public func setPenToolWheelRollEnable(_ enable: Bool) { Self.todo("setPenToolWheelRollEnable") }
     public func playVideo(_ fileId: String) { engine.playMedia(MediaDefaults.fileKey(fileId)) }
+    /// Trusted classroom ingress on the main thread; authentication and ordering belong to the host.
+    public func openRoomMediaSession(_ options: DrawsKitRoomMediaSessionOptions,
+                                     completion: @escaping (Result<DrawsKitRoomMediaSession,Error>) -> Void) {
+        engine.openRoomMediaSession(options,completion:completion)
+    }
+    public func closeRoomMediaSession(completion: @escaping (Result<[String:Any],Error>) -> Void) {
+        engine.closeRoomMediaSession(completion:completion)
+    }
+
+    public func applyMediaProgramEvent(_ json: String, completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        engine.applyMediaProgramEvent(json, completion: completion)
+    }
+
+    /// Completes after queued frame preparation, media commands and layer handoff.
+    /// The caller must await the document operation before invoking this barrier.
+    public func flushMediaProgramFrame(completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        engine.flushMediaProgramFrame(completion: completion)
+    }
+
+    public func setMediaProgramControlAllowed(_ allowed: Bool) { engine.setMediaProgramControlAllowed(allowed) }
+    public func mediaProgramState() -> [String: Any] { engine.mediaProgramState() }
+    public func controlMediaProgram(key: String, instance: UInt64? = nil, action: [String: Any]) {
+        engine.controlMediaProgram(key, instance: instance, action: action)
+    }
+    public func resetMediaProgramSession() { engine.resetMediaProgramSession() }
     public func pauseVideo(_ fileId: String) { engine.pauseMedia(MediaDefaults.fileKey(fileId)) }
     public func seekVideo(_ fileId: String, _ time: Int) { engine.seekMedia(MediaDefaults.fileKey(fileId), time: time) }
     public func muteVideo(_ fileId: String, _ mute: Bool) { engine.muteMedia(MediaDefaults.fileKey(fileId), muted: mute) }

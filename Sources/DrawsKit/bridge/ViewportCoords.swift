@@ -77,6 +77,41 @@ enum ViewportPlacement {
     }
 }
 
+/// Player surface in the same letterbox as the displayed bitmap.
+/// `source` is a top-left rect in `viewport`, which is the packet's logical size.
+enum MediaSurfacePlacement {
+    static func viewRect(viewport: CGSize, view: CGSize, source: CGRect) -> CGRect {
+        guard viewport.width > 0, viewport.height > 0, view.width > 0, view.height > 0,
+              source.width > 0, source.height > 0 else { return .zero }
+        let placed = ViewportPlacement.contain(
+            sourceWidth: Float(viewport.width),
+            sourceHeight: Float(viewport.height),
+            destWidth: Float(view.width),
+            destHeight: Float(view.height)
+        )
+        let origin = ViewportPlacement.sourcePointToView(
+            sourceX: Float(source.minX),
+            sourceY: Float(source.minY),
+            placed: placed,
+            sourceWidth: Float(viewport.width),
+            sourceHeight: Float(viewport.height)
+        )
+        let corner = ViewportPlacement.sourcePointToView(
+            sourceX: Float(source.maxX),
+            sourceY: Float(source.maxY),
+            placed: placed,
+            sourceWidth: Float(viewport.width),
+            sourceHeight: Float(viewport.height)
+        )
+        return CGRect(
+            x: CGFloat(origin.0),
+            y: CGFloat(origin.1),
+            width: CGFloat(corner.0 - origin.0),
+            height: CGFloat(corner.1 - origin.1)
+        )
+    }
+}
+
 enum ViewportCoords {
     struct Transform {
         let offsetX: Float
@@ -173,6 +208,10 @@ enum ViewportCoords {
         let y: Float
         let width: Float
         let height: Float
+        var radius: Float = 0
+        var pageWidth: Float = 0
+        var pageHeight: Float = 0
+        var pageRadius: Float = 0
     }
 
     static func mediaSlotToScreen(
@@ -185,12 +224,45 @@ enum ViewportCoords {
         let translateX = Float(layerTf?.double("translate_x") ?? 0)
         let translateY = Float(layerTf?.double("translate_y") ?? 0)
         let layerScale = Float(layerTf?.double("scale") ?? 1)
-        let pageX = translateX + Float(slot.double("x")) * layerScale
-        let pageY = translateY + Float(slot.double("y")) * layerScale
-        let pageW = Float(slot.double("width")) * layerScale
-        let pageH = Float(slot.double("height")) * layerScale
+        let clip = slot.dict("clip")
+        let clipRect = clip?.dict("rect")
+        let usingClip = (clipRect?.double("width") ?? 0) > 0 && (clipRect?.double("height") ?? 0) > 0
+        guard let contentRect = usingClip ? clipRect : slot.dict("rect") else { return nil }
+        let pageX = translateX + Float(contentRect.double("x")) * layerScale
+        let pageY = translateY + Float(contentRect.double("y")) * layerScale
+        let pageW = Float(contentRect.double("width")) * layerScale
+        let pageH = Float(contentRect.double("height")) * layerScale
         let origin = worldToScreen(worldX: pageX, worldY: pageY, transform: transform)
         let corner = worldToScreen(worldX: pageX + pageW, worldY: pageY + pageH, transform: transform)
+        let width = corner.0 - origin.0
+        let pageWidth = Float(contentRect.double("width"))
+        let pageHeight = Float(contentRect.double("height"))
+        let contentRadius = usingClip ? Float(clip?.double("radius") ?? 0) : 0
+        let radius = pageWidth > 0 ? contentRadius * (width / pageWidth) : 0
+        return ScreenRect(
+            x: origin.0, y: origin.1, width: width, height: corner.1 - origin.1, radius: radius,
+            pageWidth: pageWidth, pageHeight: pageHeight, pageRadius: contentRadius
+        )
+    }
+
+    static func coursewarePageScreen(frame: [String: Any]?, layer: [String: Any]?) -> ScreenRect? {
+        guard contentTransform(frame: frame) != nil, let content = frame?.dict("content") else { return nil }
+        let page = layer?.dict("page")
+        let pageWidth = Float(page?.double("width") ?? 0)
+        let pageHeight = Float(page?.double("height") ?? 0)
+        let width = pageWidth > 0 ? pageWidth : Float(content.double("width"))
+        let height = pageHeight > 0 ? pageHeight : Float(content.double("height"))
+        let layerTf = layer?.dict("transform")
+        let translateX = Float(layerTf?.double("translate_x") ?? 0)
+        let translateY = Float(layerTf?.double("translate_y") ?? 0)
+        let layerScale = Float(layerTf?.double("scale") ?? 1)
+        let fitted = transform(frame: frame)
+        let origin = worldToScreen(worldX: translateX, worldY: translateY, transform: fitted)
+        let corner = worldToScreen(
+            worldX: translateX + width * layerScale,
+            worldY: translateY + height * layerScale,
+            transform: fitted
+        )
         return ScreenRect(x: origin.0, y: origin.1, width: corner.0 - origin.0, height: corner.1 - origin.1)
     }
 

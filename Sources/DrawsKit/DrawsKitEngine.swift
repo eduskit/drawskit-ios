@@ -50,7 +50,29 @@ final class DrawsKitEngine {
     private var textOverlay: TextInputOverlay?
     private var coursewareHost: CoursewareHost?
     private var mediaHost: MediaHost?
+    private var mediaProgramHost: MediaProgramPlayerHost?
+    private var mediaProgramExecutor: MediaProgramPlayerExecutor?
+    private var mediaProgramStateWake = false
+    private var mediaProgramSelected = false
+    private let requiresRoomMediaSession: Bool
+    private var mediaProgramControlAllowed = false
+    /// Classroom permission. Hidden until the host explicitly enables them.
+    private var showVideoControls = false
+    private var showAudioControls = false
+    private var showPptAudioControls = false
+    private var mediaProgramFrameJSON: String?
+    private let mediaProgramFrameLock = NSLock()
+    private var mediaProgramFramesEnabled = false
+    private var mediaProgramFrameGeneration: UInt64 = 0
+    private var mediaProgramIngressEpoch: UInt64 = 0
+    private var mediaProgramIngressPending: [UUID: Int] = [:]
+    private var mediaProgramIngressBytes = 0
+    private var mediaProgramFrameGap = true
+    private var roomMediaLease: NativeRoomMediaLease?
+    private var roomMediaControl: (([String:Any]) -> Void)?
+    private var roomMediaDestroyCompletion: (() -> Void)?
     private let mediaSync = MediaSync()
+    private let classroomMedia = ClassroomMediaRuntime()
     private var coursewareLoading: CoursewareLoadingOverlay?
     private var bootstrapLoading: BootstrapLoadingOverlay?
     private var bootstrapErrorOverlay: BootstrapErrorOverlay?
@@ -120,6 +142,9 @@ final class DrawsKitEngine {
     init(initParams: DrawsKitInitParams, emit: @escaping (String, [Any]) -> Void) {
         self.initParams = initParams
         self.emit = emit
+        requiresRoomMediaSession = initParams.config?["roomMediaSession"] as? Bool == true
+        mediaProgramSelected = requiresRoomMediaSession
+        mediaProgramFramesEnabled = requiresRoomMediaSession
         self.operationLogger = OperationLogger(
             sid: OperationLogger.createSessionId(),
             boardId: initParams.roomId,
@@ -154,6 +179,9 @@ final class DrawsKitEngine {
             },
             preloadDepth: preloadDepth
         )
+        renderer?.onPresentedPacket = { [weak self] size in
+            self?.mediaProgramHost?.noteDisplayedViewport(size)
+        }
         drawsKitView.bindEngine(self)
         if let auth = initParams.config?["authConfig"] as? [String: Any] {
             cursorController.setSystemCursorEnable(auth["systemCursorEnable"] as? Bool ?? true)
@@ -201,6 +229,11 @@ final class DrawsKitEngine {
     private func recreateCoursewareHost(boardRoot: UIView?, drawsKitView: DrawsKitView) {
         coursewareHost?.destroy()
         coursewareHost = nil
+        mediaHost?.destroy()
+        mediaHost = nil
+        mediaProgramHost?.destroy()
+        mediaProgramHost = nil
+        mediaProgramFrameJSON = nil
         guard let boardRoot else { return }
         coursewareHost = CoursewareHost(
             boardRoot: boardRoot,
@@ -219,7 +252,10 @@ final class DrawsKitEngine {
                 )
             }
         )
+        installMediaProgramHost(root: boardRoot, view: drawsKitView)
+        if mediaProgramSelected { return }
         mediaHost = MediaHost(boardRoot: boardRoot, drawsKitView: drawsKitView)
+        mediaHost?.programOwnsRemoteMedia = mediaProgramHost != nil
         mediaHost?.onVideoStatus = { [weak self] payload in
             self?.emit(DrawsKitConstants.EVENT.DK_VIDEO_STATUS_CHANGED, [payload])
             self?.mediaSync.onLocalStatus(payload)
@@ -230,6 +266,363 @@ final class DrawsKitEngine {
             self?.mediaSync.onLocalStatus(payload)
         }
         mediaSync.setSnapshot { [weak self] in self?.mediaHost?.snapshot() ?? [] }
+    }
+
+    private func invalidateMediaProgramFrames() {
+        mediaProgramFrameLock.lock(); mediaProgramFrameGeneration &+= 1; mediaProgramFrameLock.unlock()
+        mediaProgramFrameJSON = nil
+        mediaProgramFrameGap = true
+    }
+    private func ensureMediaProgramExecutor() -> MediaProgramPlayerExecutor {
+        if let executor = mediaProgramExecutor { return executor }
+        let executor = MediaProgramPlayerExecutor()
+        mediaProgramExecutor = executor; mediaProgramStateWake = false
+        executor.onPresentation = { [weak self, weak executor] in
+            guard let self, let executor, self.mediaProgramExecutor === executor else { return }
+            self.scheduleMediaProgramState(executor)
+        }
+        executor.onControlRequest = { [weak self, weak executor] request in
+            guard let self, let executor, self.mediaProgramExecutor === executor else { return }
+            if self.roomMediaLease != nil { self.roomMediaControl?(request) }
+            else { self.emit(DrawsKitConstants.EVENT.DK_MEDIA_PROGRAM_CONTROL_REQUEST, [request]) }
+        }
+        executor.onError = { [weak self, weak executor] error in
+            guard let self, let executor, self.mediaProgramExecutor === executor else { return }
+            self.emit(DrawsKitConstants.EVENT.DK_MEDIA_PROGRAM_ERROR, [["error":error]])
+        }
+        executor.policy(field: "show_video_controls", enabled: showVideoControls)
+        executor.policy(field: "show_audio_controls", enabled: showAudioControls)
+        executor.policy(field: "show_ppt_audio_controls", enabled: showPptAudioControls)
+        executor.policy(field:"can_control",enabled:mediaProgramControlAllowed)
+        return executor
+    }
+    private func scheduleMediaProgramState(_ executor: MediaProgramPlayerExecutor) {
+        guard mediaProgramExecutor === executor, !mediaProgramStateWake else { return }; mediaProgramStateWake = true
+        DispatchQueue.main.async { [weak self, weak executor] in
+            guard let self, let executor, self.mediaProgramExecutor === executor else { return }
+            self.mediaProgramStateWake = false; self.mediaProgramHost?.refresh()
+            self.emit(DrawsKitConstants.EVENT.DK_MEDIA_PROGRAM_STATE, [self.mediaProgramState()])
+        }
+    }
+    private func installMediaProgramHost(root: UIView, view: DrawsKitView) {
+        guard !destroyed, !collaborationSuspended, root !== view, view.isDescendant(of:root) else { return }
+        invalidateMediaProgramFrames()
+        let host = MediaProgramPlayerHost(root:root,view:view,executor:ensureMediaProgramExecutor())
+        mediaProgramHost = host
+        host.onNeedsFreshFrame = { [weak self, weak host] in
+            guard let self, let host, self.mediaProgramHost === host else { return }
+            self.invalidateMediaProgramFrames(); self.send(PlatformEvents.simple("surface_created"))
+        }
+        host.onVideoPresented = { [weak self, weak host] exposed in
+            guard let self, let host, self.mediaProgramHost === host else { return }
+            self.renderer?.setCoursewareVideoExposed(exposed)
+            if let frame = self.lastFrame {
+                self.renderer?.prepareSharedVectorLayer(frame: frame)
+            }
+        }
+        if mediaProgramExecutor?.configured == true { send(PlatformEvents.simple("surface_created")) }
+        mediaProgramFrameLock.lock()
+        mediaProgramFramesEnabled = true
+        mediaProgramFrameLock.unlock()
+        flushInstalledMediaFrame()
+    }
+
+    /// The host can be attached after the page is already on screen. Encode that
+    /// frame off the main thread and hand it to the catalogue, which starts the
+    /// range fetch without waiting for another snapshot.
+    private func flushInstalledMediaFrame() {
+        guard let frame = lastFrame else { return }
+        engineCallbackQueue.async { [weak self] in
+            guard let self, !self.destroyed else { return }
+            guard let json = JSONCodec.stringify(frame) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.destroyed, let host = self.mediaProgramHost else { return }
+                self.mediaProgramFrameJSON = json
+                host.sync(frame: frame, json: json)
+            }
+        }
+    }
+
+    /// Trusted ingress. Authentication/order/barriers belong to the host.
+    /// JSON framing runs on the engine callback worker, before touching UIKit.
+    func applyMediaProgramEvent(_ json: String, completion caller: @escaping (Result<[String: Any], Error>) -> Void, owner: NativeRoomMediaLease? = nil) {
+        let bytes = json.utf8.count
+        guard bytes <= 1024 * 1024 else { DispatchQueue.main.async { caller(.failure(MediaProgramBridgeError.overflow)) }; return }
+        let id = UUID()
+        mediaProgramFrameLock.lock()
+        let admitted = mediaProgramIngressPending.count < 128 && mediaProgramIngressBytes + bytes <= 64 * 1024 * 1024
+        if admitted { mediaProgramIngressPending[id] = bytes; mediaProgramIngressBytes += bytes }
+        mediaProgramFrameLock.unlock()
+        guard admitted else { DispatchQueue.main.async { caller(.failure(MediaProgramBridgeError.overflow)) }; return }
+        let completion: (Result<[String: Any], Error>) -> Void = { [self] result in
+            mediaProgramFrameLock.lock()
+            let held = mediaProgramIngressPending.removeValue(forKey: id)
+            if let held { mediaProgramIngressBytes -= held }
+            mediaProgramFrameLock.unlock()
+            if held != nil { caller(result) }
+        }
+        mediaProgramFrameLock.lock(); let epoch = mediaProgramIngressEpoch; mediaProgramFrameLock.unlock()
+        engineCallbackQueue.async { [weak self] in
+            let event = json.utf8.count <= 1024 * 1024 ? JSONCodec.parseObject(json) : nil
+            let type = event?["type"] as? String
+            let allowed = ["configure_program", "configure_room_program", "bind_program", "presentation_time", "program", "room_program", "background_playback", "program_playback_output", "program_audio_output"]
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { completion(.failure(MediaProgramBridgeError.closed)); return }
+                self.mediaProgramFrameLock.lock(); let current = epoch == self.mediaProgramIngressEpoch; self.mediaProgramFrameLock.unlock()
+                guard current, !self.destroyed, !self.collaborationSuspended, self.roomMediaLease === owner else { completion(.failure(MediaProgramBridgeError.closed)); return }
+                do { try owner?.check() } catch { completion(.failure(error)); return }
+                guard let type, allowed.contains(type) else { completion(.failure(MediaProgramBridgeError.invalidEvent)); return }
+                let configuring = type == "configure_program" || type == "configure_room_program"
+                if configuring, !self.mediaProgramSelected {
+                    self.mediaProgramSelected = true
+                    self.mediaProgramFrameLock.lock(); self.mediaProgramFramesEnabled = true; self.mediaProgramFrameLock.unlock()
+                    self.mediaSync.destroy(); self.mediaHost?.destroy(); self.mediaHost = nil
+                }
+                guard self.mediaProgramSelected else { completion(.failure(MediaProgramBridgeError.notConfigured)); return }
+                if self.mediaProgramHost == nil, configuring, let root = self.boardContainer, let view = self.view {
+                    self.installMediaProgramHost(root: root, view: view)
+                }
+                let executor = self.ensureMediaProgramExecutor()
+                let receive: MediaProgramBridge.Completion = { [weak self, weak executor] result in
+                    guard let self, let executor, self.mediaProgramExecutor === executor else { completion(.failure(MediaProgramBridgeError.closed)); return }
+                    if case let .success(reply) = result, configuring, reply["ok"] as? Bool == true {
+                        // A separate flush is required before a Room document ACK.
+                        self.send(PlatformEvents.simple("surface_created"))
+                    }
+                    completion(result)
+                    self.scheduleMediaProgramState(executor)
+                }
+                if type == "program_audio_output" || type == "program_playback_output" { executor.applyAudioOutput(json, completion: receive) }
+                else { executor.trustedEvent(json, completion: receive) }
+            }
+        }
+    }
+    /// Waits for already queued Core frame preparation and native media handoff.
+    /// Call after the document operation has completed, before confirming its ACK.
+    func flushMediaProgramFrame(completion: @escaping (Result<[String: Any], Error>) -> Void, owner: NativeRoomMediaLease? = nil) {
+        mediaProgramFrameLock.lock(); let epoch = mediaProgramIngressEpoch; mediaProgramFrameLock.unlock()
+        NativeMediaFrameBarrier.enqueue(worker:engineCallbackQueue,delivery:.main) { [weak self] in
+            guard let self else { completion(.failure(MediaProgramBridgeError.closed)); return }
+            self.mediaProgramFrameLock.lock(); let current = epoch == self.mediaProgramIngressEpoch; self.mediaProgramFrameLock.unlock()
+            guard current, !self.destroyed, !self.collaborationSuspended, self.roomMediaLease === owner else {
+                completion(.failure(MediaProgramBridgeError.closed)); return
+            }
+            do { try owner?.check() } catch { completion(.failure(error)); return }
+            // A scene gap keeps the previous picture. Handoff must use that
+            // frame; treating the gap as "not configured" closes the room.
+            guard let frame = self.lastFrame, let json = self.mediaProgramFrameJSON, let host = self.mediaProgramHost else {
+                completion(.failure(MediaProgramBridgeError.notConfigured)); return
+            }
+            host.sync(frame: frame, json: json, completion: completion)
+        }
+    }
+    /// Main-thread attachment entry; all Core/SDK effects execute on workers.
+    func openRoomMediaSession(_ options: DrawsKitRoomMediaSessionOptions,
+                              completion: @escaping (Result<DrawsKitRoomMediaSession,Error>) -> Void) {
+        precondition(Thread.isMainThread)
+        guard !destroyed, !collaborationSuspended, roomMediaLease == nil,
+              let native = session, let coordinator = syncCoordinator,
+              mediaProgramHost != nil || (boardContainer != nil && view != nil) else {
+            DispatchQueue.global(qos:.userInitiated).async { completion(.failure(NativeRoomSessionDriver.error("media_session_unavailable"))) }; return
+        }
+        let lease = NativeRoomMediaLease()
+        roomMediaLease = lease; historyReady = false; applyDrawPermission()
+        mediaProgramSelected = true
+        mediaProgramFrameLock.lock(); mediaProgramFramesEnabled = true; mediaProgramFrameLock.unlock()
+        mediaSync.destroy(); mediaHost?.destroy(); mediaHost = nil
+        let handoff: (@escaping NativeRoomMediaCapabilities.Completion) -> Void = { [weak self, weak lease] done in
+            guard let self, let lease else { done(.failure(MediaProgramBridgeError.closed)); return }
+            self.flushMediaProgramFrame(completion:{ done($0.map { $0 as Any }) },owner:lease)
+        }
+        let apply: ([String:Any], @escaping NativeRoomMediaCapabilities.Completion) -> Void = { [weak self, weak lease] event,done in
+            guard let self, let lease else { done(.failure(MediaProgramBridgeError.closed)); return }
+            if event["type"] as? String == "set_policy" {
+                guard event["field"] as? String == "can_control", let enabled = event["enabled"] as? Bool else {
+                    done(.failure(MediaProgramBridgeError.invalidEvent)); return
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.destroyed, !self.collaborationSuspended, self.roomMediaLease === lease,
+                          let executor = self.mediaProgramExecutor else { done(.failure(MediaProgramBridgeError.closed)); return }
+                    do { try lease.check() } catch { done(.failure(error)); return }
+                    self.mediaProgramControlAllowed = enabled
+                    executor.policy(field:"can_control",enabled:enabled) { done($0.map { $0 as Any }) }
+                }
+                return
+            }
+            do {
+                let data = try JSONSerialization.data(withJSONObject:event)
+                self.applyMediaProgramEvent(String(decoding:data,as:UTF8.self),completion:{ done($0.map { $0 as Any }) },owner:lease)
+            } catch { done(.failure(error)) }
+        }
+        let capabilities = NativeRoomMediaCapabilities(ports:.init(stop:{ [weak self, weak lease] done in
+            DispatchQueue.main.async { [weak self, weak lease] in
+                guard let self, let lease, self.roomMediaLease === lease else { done(.failure(MediaProgramBridgeError.closed)); return }
+                self.mediaProgramHost?.destroy(); self.mediaProgramHost = nil
+                let executor = self.mediaProgramExecutor; self.mediaProgramExecutor = nil
+                self.mediaProgramStateWake = false; self.invalidateMediaProgramFrames()
+                if let executor { executor.close { done(.success(NSNull())) } }
+                else { done(.success(NSNull())) }
+            }
+        },claim:{ done in
+            coordinator.claimOrderedDocumentDelivery { result in
+                done(result.map { state in ["active":state.active,"ordered_owned":state.ordered_owned,
+                    "pending_ops":state.pending_ops,"history_ready":state.history_ready] as Any })
+            }
+        } ,request:options.request,cleanupRequest:options.cleanupRequest,clock:options.clockSample,waitClock:options.waitForClock,canControl:options.canControl,
+        open:{ [weak lease] payload,done in
+            guard let lease else { done(.failure(MediaProgramBridgeError.closed)); return }
+            guard let epoch = payload["room_epoch"] as? String else { done(.failure(MediaProgramBridgeError.invalidEvent)); return }
+            do { try lease.bindRoomEpoch(epoch) } catch { done(.failure(error)); return }
+            apply(["type":"configure_program","protocol_version":1,"room_epoch":epoch]) { result in
+                DispatchQueue.global(qos:.userInitiated).async {
+                    switch result {
+                    case .failure: done(result)
+                    case .success(let value):
+                        guard let reply = value as? [String:Any], reply["ok"] as? Bool == true else {
+                            done(.failure(NativeRoomSessionDriver.error("media_program_configuration_rejected"))); return
+                        }
+                        guard let initial = options.initialPlayback else { done(result); return }
+                        apply(["type":"background_playback","allowed":initial.allowed]) { background in
+                            DispatchQueue.global(qos:.userInitiated).async {
+                                do {
+                                    guard let confirmed = try background.get() as? [String:Any],
+                                          confirmed["ok"] as? Bool == true,
+                                          confirmed["background_playback_allowed"] as? Bool == initial.allowed else {
+                                        throw NativeRoomSessionDriver.error("media_background_playback_rejected")
+                                    }
+                                    apply(["type":"program_playback_output", "room_epoch":epoch,
+                                           "request_id":initial.requestId, "allowed":initial.allowed]) { output in
+                                        do { let receipt = try output.get(); try initial.validate(receipt, roomEpoch:epoch); done(.success(receipt)) }
+                                        catch { done(.failure(error)) }
+                                    }
+                                } catch { done(.failure(error)) }
+                            }
+                        }
+                    }
+                }
+            }
+        },apply:apply,handoff:handoff,applied:{ seq,done in
+            coordinator.noteOrderedDocumentsApplied(seq) { done($0.map { $0 as Any }) }
+        }))
+        let driver = native.makeRoomSessionDriver(execute:{ effect,cancellation,cleanup,done in
+            capabilities.execute(effect,cancellation:cancellation,cleanup:cleanup,completion:done)
+        },assertCurrent:{ [weak lease] in
+            guard let lease else { throw MediaProgramBridgeError.closed }
+            try lease.check(); try options.assertCurrent()
+        },quiesce:{ [weak self,weak lease] in
+            lease?.quiesce()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.roomMediaLease === lease else { return }
+                self.historyReady = false; self.applyDrawPermission()
+                self.mediaProgramExecutor?.setSurfaceVisible(false)
+            }
+        },onReady:{ [weak self,weak lease] ready in
+            lease?.setReady(ready)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.roomMediaLease === lease else { return }
+                self.historyReady = ready; self.applyDrawPermission()
+            }
+            options.onReady(ready)
+        },onRetired:{ [weak self,weak lease] in
+            options.onRetired()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.roomMediaLease === lease else { return }
+                self.roomMediaLease = nil; self.roomMediaControl = nil
+                let finish = self.roomMediaDestroyCompletion; self.roomMediaDestroyCompletion = nil; finish?()
+            }
+        })
+        lease.driver = driver
+        roomMediaControl = { command in
+            DispatchQueue.global(qos:.userInitiated).async {
+                do {
+                    try lease.check(); try options.assertCurrent()
+                    let (id,cancellation) = try lease.beginControl()
+                    cancellation.install(options.request(["operation":"command","command":command]) { result in
+                        lease.endControl(id)
+                        if case let .failure(error) = result { options.onControlError(error) }
+                    })
+                } catch { options.onControlError(error) }
+            }
+        }
+        driver.open(supportsRate:options.supportsRate) { result in
+            do {
+                let reply = try result.get()
+                guard let id = reply["session_id"] as? String else { throw NativeRoomSessionDriver.error("media_driver_missing_session") }
+                completion(.success(DrawsKitRoomMediaSession(sessionId:id,driver:driver) { requestId, allowed, done in
+                    DispatchQueue.global(qos:.userInitiated).async {
+                        do {
+                            try lease.check(); try options.assertCurrent()
+                            let target = try lease.playbackTarget(requestId:requestId,allowed:allowed)
+                            apply(["type":"background_playback","allowed":allowed]) { background in
+                                DispatchQueue.global(qos:.userInitiated).async {
+                                    do {
+                                        guard let confirmed = try background.get() as? [String:Any],
+                                              confirmed["ok"] as? Bool == true,
+                                              confirmed["background_playback_allowed"] as? Bool == allowed else {
+                                            throw NativeRoomSessionDriver.error("media_background_playback_rejected")
+                                        }
+                                        try lease.check(); try options.assertCurrent()
+                                        apply(target) { result in
+                                            DispatchQueue.global(qos:.userInitiated).async {
+                                                do {
+                                                    let value = try result.get()
+                                                    try lease.check(); try options.assertCurrent()
+                                                    guard let receipt = value as? [String:Any] else { throw MediaProgramBridgeError.invalidReply }
+                                                    done(.success(receipt))
+                                                } catch { done(.failure(error)) }
+                                            }
+                                        }
+                                    } catch { done(.failure(error)) }
+                                }
+                            }
+                        } catch { done(.failure(error)) }
+                    }
+                }))
+            } catch { completion(.failure(error)) }
+        }
+    }
+    /// Also permits retrying an unsettled cleanup after open/close has failed.
+    func closeRoomMediaSession(completion: @escaping (Result<[String:Any],Error>) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let driver = self?.roomMediaLease?.driver else {
+                // No Room owner was created, or Core has already retired it.
+                completion(.success(["ok":true,"closed":true,"settled":true,"ready":false])); return
+            }
+            driver.close(completion:completion)
+        }
+    }
+    private func retireMediaProgramIngress() {
+        mediaProgramFrameLock.lock(); mediaProgramIngressEpoch &+= 1; mediaProgramFrameLock.unlock()
+    }
+    func setMediaProgramControlAllowed(_ allowed: Bool) {
+        precondition(Thread.isMainThread)
+        guard !destroyed, !collaborationSuspended, roomMediaLease == nil else { return }
+        mediaProgramControlAllowed = allowed
+        mediaProgramExecutor?.policy(field: "can_control", enabled: allowed)
+    }
+    func mediaProgramState() -> [String: Any] {
+        precondition(Thread.isMainThread)
+        return ["selected":mediaProgramSelected,"available":mediaProgramHost != nil,"closed":destroyed,"suspended":collaborationSuspended,
+                "configured":mediaProgramExecutor?.configured ?? false,"surface_ready":mediaProgramHost?.surfaceReady ?? false,
+                "players":mediaProgramExecutor?.states ?? [],"programs":mediaProgramExecutor?.programs ?? []]
+    }
+    func controlMediaProgram(_ key: String, instance: UInt64?, action: [String: Any]) {
+        precondition(Thread.isMainThread)
+        guard !destroyed, !collaborationSuspended, let executor = mediaProgramExecutor else {
+            emit(DrawsKitConstants.EVENT.DK_MEDIA_PROGRAM_ERROR, [["error":"media_program_not_available"]]); return
+        }
+        executor.control(key: key, instance: instance, action: action)
+    }
+    /// A fresh bootstrap is required after this call; never restores legacy IM.
+    func resetMediaProgramSession() {
+        precondition(Thread.isMainThread)
+        guard !destroyed, !collaborationSuspended, mediaProgramSelected, roomMediaLease == nil else { return }
+        retireMediaProgramIngress()
+        mediaProgramHost?.destroy(); mediaProgramHost = nil
+        mediaProgramExecutor?.close(); mediaProgramExecutor = nil; mediaProgramStateWake = false
+        invalidateMediaProgramFrames()
+        if let root = boardContainer, let view { installMediaProgramHost(root: root, view: view) }
+        send(PlatformEvents.simple("surface_created"))
     }
 
     private func scheduleResizeAndDisplay(_ drawsKitView: DrawsKitView) {
@@ -254,6 +647,9 @@ final class DrawsKitEngine {
         coursewareHost = nil
         mediaHost?.destroy()
         mediaHost = nil
+        mediaProgramHost?.destroy()
+        mediaProgramHost = nil
+        mediaProgramFrameJSON = nil
         mediaSync.destroy()
         coursewareLoading?.destroy()
         coursewareLoading = nil
@@ -269,6 +665,8 @@ final class DrawsKitEngine {
         renderer = nil
         view = nil
         boardContainer = nil
+        invalidateMediaProgramFrames()
+        if mediaProgramSelected { emit(DrawsKitConstants.EVENT.DK_MEDIA_PROGRAM_STATE, [mediaProgramState()]) }
     }
 
     func awaitReady(timeout: TimeInterval = EngineDefaults.engineBootstrapTimeout) -> Bool {
@@ -280,7 +678,7 @@ final class DrawsKitEngine {
     }
 
     private func applyDrawPermission() {
-        drawEnabled = !collaborationSuspended && historyReady && serverCanDraw && requestedDrawEnabled
+        drawEnabled = !collaborationSuspended && historyReady && serverCanDraw && requestedDrawEnabled && (roomMediaLease?.isReady ?? !requiresRoomMediaSession)
         cursorController.setDrawEnabled(drawEnabled)
     }
 
@@ -709,6 +1107,10 @@ final class DrawsKitEngine {
     }
 
     func onSizeChanged(width: CGFloat, height: CGFloat) {
+        if let size = renderer?.displayedLogicalViewport() {
+            mediaProgramHost?.noteDisplayedViewport(size)
+        }
+        mediaProgramHost?.layout()
         guard width > 0, height > 0 else { return }
         let logicalW = max(Int(width), 1)
         let logicalH = max(Int(height), 1)
@@ -759,8 +1161,14 @@ final class DrawsKitEngine {
             }
         }
         let materializeWasGap = renderer.lastMaterializeWasGap
+        mediaProgramFrameLock.lock()
+        let encodeMediaFrame = mediaProgramFramesEnabled
+        let mediaFrameGeneration = mediaProgramFrameGeneration
+        mediaProgramFrameLock.unlock()
+        let mediaJSON = encodeMediaFrame && !materializeWasGap ? JSONCodec.stringify(frame) : nil
         DispatchQueue.main.async { [weak self, weak renderer] in
             guard let self, !self.destroyed, renderer === self.renderer else { return }
+            self.mediaProgramFrameGap = materializeWasGap
             // scene-gap 时 materialize 会交出空 layers；保留上一帧画面，等 full snapshot 再替换。
             if materializeWasGap {
                 if self.lastFrame == nil { self.lastFrame = frame }
@@ -776,6 +1184,11 @@ final class DrawsKitEngine {
             }
             self.coursewareHost?.sync(self.lastFrame ?? frame)
             self.mediaHost?.sync(self.lastFrame ?? frame)
+            self.mediaProgramFrameLock.lock(); let mediaFrameCurrent = mediaFrameGeneration == self.mediaProgramFrameGeneration; self.mediaProgramFrameLock.unlock()
+            if !materializeWasGap, mediaFrameCurrent, let mediaJSON {
+                self.mediaProgramFrameJSON = mediaJSON
+                self.mediaProgramHost?.sync(frame: frame, json: mediaJSON)
+            }
             self.invalidateDirty(frame)
             self.syncHistoryEvents(frame)
             self.syncSelectionEvents(frame)
@@ -840,6 +1253,65 @@ final class DrawsKitEngine {
         if !clipped.isNull, !clipped.isEmpty { view.setNeedsDisplay(clipped) }
     }
 
+    private func sendMediaClock(_ encode: @escaping () throws -> String) {
+        engineCallbackQueue.async { [weak self] in
+            guard let self, !self.destroyed, !self.collaborationSuspended else { return }
+            guard let session = self.session else { return }
+            do {
+                let status = session.send(json: try encode())
+                if status != 0 { throw NSError(domain: "DrawsKit.MediaClock", code: Int(status)) }
+            }
+            catch { self.emit(DrawsKitConstants.EVENT.DK_WARNING, [[
+                "code": DrawsKitConstants.WarningCode.DRAWSKIT_WARNING_ILLEGAL_OPERATION,
+                "message": "media_clock_delivery_failed",
+            ]]) }
+        }
+    }
+    func setMediaClock(server: UInt64, local: UInt64, displayed: UInt64?) {
+        sendMediaClock { try NativeMediaClockInput.typed(server: server, local: local, displayed: displayed) }
+        publishDisplayClock(displayed.map { NSNumber(value: $0) })
+    }
+    func setMediaClockObservation(_ payloadJson: String) {
+        sendMediaClock { try NativeMediaClockInput.observation(payloadJson) }
+        engineCallbackQueue.async { [weak self] in
+            guard let self, !self.destroyed else { return }
+            guard let data = payloadJson.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let active = object["active"] as? Bool
+            else { return }
+            self.publishDisplayClock(active ? object["displayedMs"] as? NSNumber : nil)
+        }
+    }
+    private func publishDisplayClock(_ displayed: NSNumber?) {
+        engineCallbackQueue.async { [weak self] in
+            guard let self, !self.destroyed else { return }
+            let event: [String: Any] = ["type": "display_clock", "displayed_ms": displayed ?? NSNull()]
+            guard JSONSerialization.isValidJSONObject(event),
+                  let data = try? JSONSerialization.data(withJSONObject: event),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            self.classroomMedia.commands(json) { [weak self] commands in
+                self?.applyPlaybackCommands(commands)
+            }
+        }
+    }
+    private func applyPlaybackCommands(_ commands: [[String: Any]]) {
+        guard !destroyed, !collaborationSuspended, !commands.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.destroyed, !self.collaborationSuspended else { return }
+            if self.mediaProgramHost != nil {
+                self.mediaProgramExecutor?.applyClassroomTransport(commands)
+            }
+            for command in commands {
+                guard let commandKey = command["key"] as? String, let type = command["type"] as? String else { continue }
+                if type == "seek", let positionMs = (command["position_ms"] as? NSNumber)?.intValue {
+                    self.mediaHost?.seek(commandKey, time: positionMs / 1000)
+                } else if type == "play" { self.mediaHost?.play(commandKey) }
+                else if type == "pause" { self.mediaHost?.pause(commandKey) }
+            }
+        }
+    }
+
     func send(_ json: String) {
         guard !destroyed else { return }
         engineCallbackQueue.async { [weak self] in
@@ -866,24 +1338,36 @@ final class DrawsKitEngine {
         defer { collaborationLock.unlock() }
         return suspended
     }
-    func suspendCollaboration() {
-        collaborationLock.lock()
-        suspended = true
-        collaborationLock.unlock()
-        setDrawEnable(false)
-        imBridge?.destroy(); imBridge = nil
-        actionReporter?.destroy(); actionReporter = nil
-        let stopMedia = {
-            self.mediaSync.destroy()
-            self.mediaHost?.destroy(); self.mediaHost = nil
-            self.coursewareHost?.destroy(); self.coursewareHost = nil
-        }
-        if Thread.isMainThread {
-            stopMedia()
-            DispatchQueue.global(qos: .userInitiated).async { self.syncCoordinator?.suspendCollaboration() }
-        } else {
-            DispatchQueue.main.sync(execute: stopMedia)
-            syncCoordinator?.suspendCollaboration()
+    /// Receipt covers native players/bridge and synchronization suspension.
+    /// Room leases have their own Core cleanup receipt; this does not invent it.
+    func suspendCollaboration(completion: @escaping () -> Void = {}) {
+        retireMediaProgramIngress()
+        collaborationLock.lock(); suspended = true; collaborationLock.unlock()
+        DispatchQueue.main.async { [self] in
+            setDrawEnable(false)
+            imBridge?.destroy(); imBridge = nil
+            actionReporter?.destroy(); actionReporter = nil
+            roomMediaLease?.driver?.close { _ in }
+            mediaSync.destroy()
+            mediaHost?.destroy(); mediaHost = nil
+            mediaProgramHost?.destroy(); mediaProgramHost = nil
+            mediaProgramFrameJSON = nil
+            mediaProgramControlAllowed = false
+            let executor = mediaProgramExecutor; mediaProgramExecutor = nil
+            mediaProgramStateWake = false; invalidateMediaProgramFrames()
+            coursewareHost?.destroy(); coursewareHost = nil
+            let group = DispatchGroup()
+            group.enter()
+            if let executor { executor.close { group.leave() } } else { group.leave() }
+            let coordinator = syncCoordinator
+            group.enter()
+            DispatchQueue.global(qos:.userInitiated).async { [self] in
+                coordinator?.suspendCollaboration()
+                // Coordinator sends ordered engine events. Fence their actual
+                // worker application before acknowledging synchronization stop.
+                engineCallbackQueue.async { group.leave() }
+            }
+            group.notify(queue:.global(qos:.userInitiated),execute:completion)
         }
     }
 
@@ -1381,6 +1865,7 @@ final class DrawsKitEngine {
 
     func destroy() {
         guard !destroyed else { return }
+        retireMediaProgramIngress()
         operationLogger.action("sdk.destroy", phase: "ok", result: "ok")
         destroyed = true
         closeTextOverlay()
@@ -1388,7 +1873,12 @@ final class DrawsKitEngine {
         coursewareHost = nil
         mediaHost?.destroy()
         mediaHost = nil
+        mediaProgramHost?.destroy()
+        mediaProgramHost = nil
+        mediaProgramExecutor?.close(); mediaProgramExecutor = nil; mediaProgramStateWake = false
+        mediaProgramFrameJSON = nil
         mediaSync.destroy()
+        classroomMedia.close()
         coursewareLoading?.destroy()
         coursewareLoading = nil
         bootstrapLoading?.destroy()
@@ -1406,13 +1896,16 @@ final class DrawsKitEngine {
         boardContainer = nil
         let coordinator = syncCoordinator
         syncCoordinator = nil
-        if let coordinator {
-            coordinator.destroy { [self] in
-                releaseNativeSession()
-            }
-        } else {
-            releaseNativeSession()
+        let finishNative = { [self] in
+            if let coordinator { coordinator.destroy { [self] in releaseNativeSession() } }
+            else { releaseNativeSession() }
         }
+        if let driver = roomMediaLease?.driver {
+            // Keep Core/Sync alive until Core acknowledges terminal cleanup.
+            // A failed cleanup can be retried through closeRoomMediaSession.
+            roomMediaDestroyCompletion = finishNative
+            driver.close { _ in }
+        } else { finishNative() }
         emit(DrawsKitConstants.EVENT.DK_DESTROY, [["id": initParams.id]])
     }
 
@@ -1569,40 +2062,94 @@ final class DrawsKitEngine {
         ))
     }
 
-    func playMedia(_ key: String) { mediaHost?.play(key) }
-    func pauseMedia(_ key: String) { mediaHost?.pause(key) }
-    func seekMedia(_ key: String, time: Int) { mediaHost?.seek(key, time: time) }
-    func muteMedia(_ key: String, muted: Bool) { mediaHost?.mute(key, muted: muted) }
-    func setMediaVolume(_ key: String, volume: Int) { mediaHost?.setVolume(key, volume: volume) }
-    func getMediaVolume(_ key: String) -> Int { mediaHost?.getVolume(key) ?? MediaDefaults.defaultAudioVolume }
-    func setShowVideoControl(_ show: Bool) { mediaHost?.setShowVideoControl(show) }
-    func setEnableAudioControl(_ enable: Bool) { mediaHost?.setEnableAudioControl(enable) }
-    func setShowPPTAudioControls(_ show: Bool) { mediaHost?.setShowPPTAudioControls(show) }
-    func setVideoFileDrawEnable(_ enable: Bool) { mediaHost?.setVideoFileDrawEnable(enable) }
-    func soundMuteForPPT(_ mute: Bool) { mediaHost?.soundMuteForPPT(mute) }
-    func setSyncAudioStatusEnable(_ enable: Bool) { mediaSync.setSyncAudioStatusEnable(enable) }
-    func setSyncVideoStatusEnable(_ enable: Bool) { mediaSync.setSyncVideoStatusEnable(enable) }
-    func startSyncVideoStatus() { mediaSync.startSyncVideoStatus() }
+    func playMedia(_ key: String) { if mediaProgramSelected { controlMediaProgram(key, instance:nil, action:["action":"play"]) } else { mediaHost?.play(key) } }
+    func pauseMedia(_ key: String) { if mediaProgramSelected { controlMediaProgram(key, instance:nil, action:["action":"pause"]) } else { mediaHost?.pause(key) } }
+    func seekMedia(_ key: String, time: Int) {
+        if mediaProgramSelected {
+            let (ms, overflow) = time.multipliedReportingOverflow(by:1000)
+            guard !overflow else { return }; controlMediaProgram(key, instance:nil, action:["action":"seek","position_ms":ms])
+        } else { mediaHost?.seek(key,time:time) }
+    }
+    func muteMedia(_ key: String, muted: Bool) { if mediaProgramSelected { controlMediaProgram(key,instance:nil,action:["action":"mute","muted":muted]) } else { mediaHost?.mute(key,muted:muted) } }
+    func setMediaVolume(_ key: String, volume: Int) { if mediaProgramSelected { controlMediaProgram(key,instance:nil,action:["action":"volume","volume":volume]) } else { mediaHost?.setVolume(key,volume:volume) } }
+    func getMediaVolume(_ key: String) -> Int {
+        if !mediaProgramSelected { return mediaHost?.getVolume(key) ?? MediaDefaults.defaultAudioVolume }
+        if let local = mediaProgramExecutor?.programs.first(where: { $0["key"] as? String == key })?["local_volume"] as? NSNumber { return local.intValue }
+        return (mediaProgramExecutor?.states.first { ($0["source"] as? [String:Any])?["key"] as? String == key }?["volume"] as? NSNumber)?.intValue ?? 100
+    }
+    func setShowVideoControl(_ show: Bool) {
+        showVideoControls = show
+        mediaProgramExecutor?.policy(field: "show_video_controls", enabled: show)
+        if !mediaProgramSelected { mediaHost?.setShowVideoControl(show) }
+    }
+    func setEnableAudioControl(_ enable: Bool) {
+        showAudioControls = enable
+        mediaProgramExecutor?.policy(field: "show_audio_controls", enabled: enable)
+        if !mediaProgramSelected { mediaHost?.setEnableAudioControl(enable) }
+    }
+    func setShowPPTAudioControls(_ show: Bool) {
+        showPptAudioControls = show
+        mediaProgramExecutor?.policy(field: "show_ppt_audio_controls", enabled: show)
+        if !mediaProgramSelected { mediaHost?.setShowPPTAudioControls(show) }
+    }
+    func setVideoFileDrawEnable(_ enable: Bool) { if mediaProgramSelected { mediaProgramExecutor?.policy(field:"video_draw_enabled",enabled:enable) } else { mediaHost?.setVideoFileDrawEnable(enable) } }
+    func soundMuteForPPT(_ mute: Bool) { if mediaProgramSelected { mediaProgramExecutor?.policy(field:"ppt_muted",enabled:mute) } else { mediaHost?.soundMuteForPPT(mute) } }
+    func setSyncAudioStatusEnable(_ enable: Bool) { if !mediaProgramSelected { mediaSync.setSyncAudioStatusEnable(enable) } }
+    func setSyncVideoStatusEnable(_ enable: Bool) { if !mediaProgramSelected { mediaSync.setSyncVideoStatusEnable(enable) } }
+    func startSyncVideoStatus() { if !mediaProgramSelected { mediaSync.startSyncVideoStatus() } }
     func stopSyncVideoStatus() { mediaSync.stopSyncVideoStatus() }
 
     private func applyMediaSyncInbound(_ payload: Any) -> Bool {
+        // The program host owns the bytes, but classroom play/pause/seek still
+        // arrive as IM until a room media program is configured.
+        guard !mediaProgramSelected else { return false }
         guard let message = mediaSync.parseInbound(payload),
               let key = message["key"] as? String,
-              let action = message["action"] as? String
+              let capture = message["capture_server_ms"] as? NSNumber
         else { return false }
-        let position = Int(message["position"] as? Double ?? 0)
-        switch action {
-        case MediaDefaults.syncActionPlay, MediaDefaults.syncActionState:
-            mediaHost?.seek(key, time: position)
-            mediaHost?.play(key)
-        case MediaDefaults.syncActionPause:
-            mediaHost?.seek(key, time: position)
-            mediaHost?.pause(key)
-        case MediaDefaults.syncActionSeek:
-            mediaHost?.seek(key, time: position)
-        default:
-            break
+        let seconds = message["position"] as? Double ?? 0
+        guard seconds.isFinite, seconds >= 0, seconds <= 604800 else { return false }
+        let decide = { [weak self] in
+            guard let self, !self.destroyed, !self.collaborationSuspended else { return }
+            let current = self.mediaHost?.snapshot().first { $0["key"] as? String == key }
+            let program = self.mediaProgramExecutor?.states.first {
+                ($0["source"] as? [String: Any])?["key"] as? String == key
+            }
+            let programSeconds = (program?["position_ms"] as? NSNumber).map { $0.doubleValue / 1000 }
+            let hostSeconds = current?["position"] as? Double
+            let observed = programSeconds ?? hostSeconds ?? 0
+            guard observed.isFinite, observed >= 0 else { return }
+            let status = current?["status"] as? Int ?? 0
+            let hostPlaying = status == DrawsKitConstants.DrawsKitVideoStatus.DRAWSKIT_VIDEO_STATUS_PLAYING
+                || status == DrawsKitConstants.DrawsKitAudioStatus.DRAWSKIT_AUDIO_STATUS_PLAYING
+            let playing = (program?["status"] as? String).map { $0 == "playing" } ?? hostPlaying
+            var sample: [String: Any] = [
+                "type": MediaDefaults.syncMessageType,
+                "key": key,
+                "action": message["action"] as? String ?? "",
+                "position": seconds,
+                "at": (message["at"] as? NSNumber)?.uint64Value ?? 0,
+                "capture_server_ms": capture.uint64Value,
+            ]
+            if let kind = message["kind"] as? String { sample["kind"] = kind }
+            if let status = message["status"] as? NSNumber { sample["status"] = status.intValue }
+            let event: [String: Any] = [
+                "type": "classroom_remote",
+                "observed_position_ms": Int((observed * 1000).rounded()),
+                "observed_duration_ms": 0,
+                "observed_playing": playing,
+                "seekable": true,
+                "payload": sample,
+            ]
+            guard JSONSerialization.isValidJSONObject(event),
+                  let data = try? JSONSerialization.data(withJSONObject: event),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            self.classroomMedia.commands(json) { [weak self] commands in
+                self?.applyPlaybackCommands(commands)
+            }
         }
+        if Thread.isMainThread { decide() } else { DispatchQueue.main.async(execute: decide) }
         return true
     }
 
@@ -1629,6 +2176,12 @@ final class DrawsKitEngine {
         width: Double = 0,
         height: Double = 0
     ) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.kickCoursewarePageLoad(url: url, format: format, width: width, height: height)
+            }
+            return
+        }
         imageCache.forgetAssetFailure(url)
         let isSvg = format == "svg" || url.localizedCaseInsensitiveContains(".svg")
         if !isSvg {

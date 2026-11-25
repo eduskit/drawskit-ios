@@ -1,4 +1,7 @@
+import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
 /// Renderer visual defaults (selection, laser, arrow, rough).
 /// Keep in sync with Web `renderDefaults.ts` and Android `RenderDefaults`.
@@ -41,6 +44,7 @@ enum RenderDefaults {
     static let pressureWidthSpan: CGFloat = 0.65
     static let minPressureWidthFactor: CGFloat = 0.5
 
+    #if canImport(UIKit)
     static var selectionBoxStrokeUIColor: UIColor {
         UIColor(hex: selectionBoxStrokeColor) ?? UIColor(red: 0, green: 0.4, blue: 1, alpha: 1)
     }
@@ -48,8 +52,10 @@ enum RenderDefaults {
     static var laserCoreUIColor: UIColor {
         UIColor(hex: laserCoreColor) ?? UIColor(red: laserGlowR, green: laserGlowG, blue: laserGlowB, alpha: 1)
     }
+    #endif
 }
 
+#if canImport(UIKit)
 private extension UIColor {
     convenience init?(hex: String) {
         var value = hex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -63,3 +69,4 @@ private extension UIColor {
         )
     }
 }
+#endif

@@ -431,6 +431,76 @@ public enum NativeEngine {
             }
         }
 
+        /// Trusted session worker; never the UIKit/render thread.
+        func orderedMediaCutJson(_ json: String) -> String? {
+            precondition(!Thread.isMainThread, "media_session_requires_worker")
+            return withAliveHandle(nil) { NativeMediaSessionPort.ordered($0, json: json) }
+        }
+
+        func importMediaCheckpointJson(_ bytes: Data, metadata: String) -> String? {
+            precondition(!Thread.isMainThread, "media_session_requires_worker")
+            return withAliveHandle(nil) { NativeMediaSessionPort.restore($0, bytes: bytes, metadata: metadata) }
+        }
+
+        /// Internal native effect adapter. SDK/classroom supplies every other
+        /// actual capability and frame handoff; no fallback receipts are created.
+        func makeRoomSessionDriver(execute: @escaping (NativeRoomSessionDriver.Reply, NativeRoomEffectCancellation, Bool,
+                                                       @escaping (Result<Any, Error>) -> Void) -> Void,
+                                   assertCurrent: @escaping () throws -> Void,
+                                   quiesce: @escaping () -> Void,
+                                   onReady: @escaping (Bool) -> Void,
+                                   onRetired: @escaping () -> Void,
+                                   now: @escaping () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) },
+                                   timeoutMs: Int64 = 20_000) -> NativeRoomSessionDriver {
+            NativeRoomSessionDriver(ports: .init(orderedCut: { [weak self] request in
+                guard let self else { throw NativeRoomSessionDriver.error("media_driver_engine_closed") }
+                let bytes = try JSONSerialization.data(withJSONObject:request)
+                guard let text = self.orderedMediaCutJson(String(decoding:bytes,as:UTF8.self)),
+                      let reply = try JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any] else {
+                    throw NativeRoomSessionDriver.error("invalid_media_driver_reply")
+                }
+                return reply
+            }, execute: { [weak self] effect, cancellation, cleanup, completion in
+                guard effect["kind"] as? String == "restore_checkpoint" else {
+                    execute(effect,cancellation,cleanup,completion); return
+                }
+                do {
+                    guard let self, let plan = effect["payload"] as? [String:Any] else {
+                        throw NativeRoomSessionDriver.error("invalid_checkpoint_plan")
+                    }
+                    let download = try self.downloadMediaCheckpoint(plan:plan,assertCurrent:{
+                        try cancellation.check(); try assertCurrent()
+                    },completion:{ result in
+                        do {
+                            let text = try result.get()
+                            completion(.success(try JSONSerialization.jsonObject(with:Data(text.utf8))))
+                        } catch { completion(.failure(error)) }
+                    })
+                    cancellation.install { download.cancel() }
+                } catch { completion(.failure(error)) }
+            }, assertCurrent:assertCurrent,quiesce:quiesce,onReady:onReady,onRetired:onRetired,now:now),timeoutMs:timeoutMs)
+        }
+
+        /// Core restore_checkpoint capability. assertCurrent must be a nonblocking
+        /// scope check and must not reenter this EngineSession. No main-thread wait.
+        func downloadMediaCheckpoint(plan: [String: Any], assertCurrent: @escaping () throws -> Void,
+                                     completion: @escaping (Result<String, Error>) -> Void) throws -> NativeMediaCheckpointDownload {
+            let download = try NativeMediaCheckpointDownload(plan: plan, importer: { [weak self] bytes, metadata, checkCancellation in
+                guard let self else { throw NSError(domain: "DrawsKit.MediaCheckpoint", code: 2) }
+                self.ffiLock.lock()
+                defer { self.ffiLock.unlock() }
+                guard self.alive else { throw NSError(domain: "DrawsKit.MediaCheckpoint", code: 2) }
+                try checkCancellation()
+                try assertCurrent()
+                guard let reply = NativeMediaSessionPort.restore(self.handle, bytes: bytes, metadata: metadata) else {
+                    throw NSError(domain: "DrawsKit.MediaCheckpoint", code: 3)
+                }
+                return reply
+            }, completion: completion)
+            download.start()
+            return download
+        }
+
         func exportWorkspaceJson(roomId: String, checkpointSeq: UInt64) -> String? {
             withAliveHandle(nil) { handle in
                 guard let ptr = roomId.withCString({

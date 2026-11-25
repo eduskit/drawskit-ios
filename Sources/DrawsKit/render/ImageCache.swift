@@ -1,5 +1,15 @@
 import UIKit
 
+@_silgen_name("wb_courseware_page_presentation")
+private func wb_courseware_page_presentation(_ drawable: UnsafePointer<CChar>?) -> UnsafePointer<CChar>?
+
+private func coursewarePagePresentation(_ drawable: String) -> String? {
+    drawable.withCString { raw in
+        guard let status = wb_courseware_page_presentation(raw) else { return nil }
+        return String(cString: status)
+    }
+}
+
 struct CoursewareStatusEvent {
     let url: String
     let status: String
@@ -527,8 +537,9 @@ final class ImageCache {
     }
 
     private func emitLoading(_ url: String) {
+        let drawable = stateQueue.sync { readyQuality[url] ?? "missing" }
+        guard coursewarePagePresentation(drawable) == "loading" else { return }
         let should: Bool = stateQueue.sync {
-            if let q = readyQuality[url], q == "full" || q == "capped" || q == "preview" { return false }
             if loadingUrls.contains(url) { return false }
             loadingUrls.insert(url)
             return true

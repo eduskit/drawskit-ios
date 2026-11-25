@@ -93,6 +93,7 @@ enum PlatformEventType {
     static let setLiveStrokeRate = "set_live_stroke_rate"
     static let tickLiveStrokes = "tick_live_strokes"
     static let setMediaClock = "set_media_clock"
+    static let setMediaClockObservation = "set_media_clock_observation"
     static let setCollabCheckpoint = "set_collab_checkpoint"
     static let setCollabContext = "set_collab_context"
     static let setLocalEditPermission = "set_local_edit_permission"

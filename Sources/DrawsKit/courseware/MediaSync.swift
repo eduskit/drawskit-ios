@@ -57,6 +57,7 @@ final class MediaSync {
                 "action": self.actionFromStatus(status, video: video),
                 "position": payload["position"] as? Double ?? 0,
                 "at": Date().timeIntervalSince1970 * 1000,
+                "capture_server_ms": 0,
                 "kind": kind,
                 "status": status,
             ])
@@ -67,7 +68,8 @@ final class MediaSync {
         guard let record = payload as? [String: Any],
               record["type"] as? String == MediaDefaults.syncMessageType,
               let key = record["key"] as? String, !key.isEmpty,
-              let action = record["action"] as? String, !action.isEmpty
+              let action = record["action"] as? String, !action.isEmpty,
+              record["capture_server_ms"] is NSNumber
         else { return nil }
         return record
     }
@@ -95,6 +97,7 @@ final class MediaSync {
                 "action": MediaDefaults.syncActionState,
                 "position": item["position"] as? Double ?? 0,
                 "at": Date().timeIntervalSince1970 * 1000,
+                "capture_server_ms": 0,
                 "kind": item["kind"] as? String ?? "",
                 "status": item["status"] as? Int ?? 0,
             ])
