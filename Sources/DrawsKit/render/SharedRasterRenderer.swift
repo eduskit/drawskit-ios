@@ -63,6 +63,7 @@ final class SharedRasterRenderer {
     private var prepareRunning = false
     private var destroyed = false
     private var didLogRasterDiagnostic = false
+    private var lastPublishedHadCourseware = false
     /// 最近一次 `materialize` 是否因 scene_delta 版本缺口提前返回（layers 可能为空）。
     private(set) var lastMaterializeWasGap = false
 
@@ -80,7 +81,8 @@ final class SharedRasterRenderer {
 
     /// Physical scale for courseware rasters (Retina). Stroke viewport.dpr stays 1.
     private var coursewareDeviceScale: CGFloat {
-        preparedPacket?.displayScale ?? 1
+        if let scale = preparedPacket?.displayScale, scale > 0 { return scale }
+        return max(UIScreen.main.scale, 1)
     }
 
     /// Rebuilds the committed scene from an incremental frame using the shared
@@ -351,8 +353,18 @@ final class SharedRasterRenderer {
         // `compileFrame` owns the single logical-point -> physical-pixel DPR
         // transform. Scaling here as well zooms the 16:9 board by DPR twice
         // and leaves only its top-left corner visible on Retina displays.
+        let coursewareUrl = CoursewareRead.getCoursewareLayer(frame)?.string("image_url") ?? ""
+        let holdPreviousCourseware = !coursewareUrl.isEmpty
+            && !imageCache.hasDrawable(coursewareUrl)
+            && lastPublishedHadCourseware
         compileFrame(in: context, frame: frame, vectorImage: image, bounds: bounds)
+        if holdPreviousCourseware {
+            // Keep the last committed courseware frame on screen until the new
+            // slide finishes decoding so page switches never flash white.
+            return
+        }
         guard let compiled = context.makeImage() else { return }
+        lastPublishedHadCourseware = !coursewareUrl.isEmpty
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.prepareLock.lock()

@@ -69,7 +69,7 @@ final class MediaProgramBridge {
         submit(json, limit: Self.eventBytes, completion: completion) { native in
             let event = try Self.object(json)
             guard let type = event["type"] as? String,
-                  ["configure_room_program", "room_program", "configure_program", "bind_program", "presentation_time", "program", "background_playback", "program_playback_output", "program_audio_output"].contains(type)
+                  ["configure_room_program", "room_program", "command_receipt", "configure_program", "bind_program", "presentation_time", "program", "background_playback", "program_playback_output", "program_audio_output"].contains(type)
             else { throw MediaProgramBridgeError.invalidEvent }
             let reply = try native.handleEvent(json)
             if ["configure_program", "configure_room_program"].contains(type), try Self.object(reply)["ok"] as? Bool == true { native.configured = true }
@@ -128,6 +128,12 @@ final class MediaProgramBridge {
     /// Range outcome from this executor. Not a trusted classroom command.
     func reportFetch(_ value: [String:Any], completion: @escaping Completion) {
         submitValue(value, reserve:64 * 1024, allowed:["fetch_result"], completion:completion)
+    }
+    /// Warm upcoming media URLs through Core FetchBook without forcing playback.
+    func prefetch(_ urls: [String], completion: @escaping Completion) {
+        let trimmed = urls.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !trimmed.isEmpty else { return }
+        submitValue(["type":"prefetch","urls":trimmed], reserve:64 * 1024, allowed:["prefetch"], completion:completion)
     }
     func control(key: String, instance: UInt64?, value: [String:Any], completion: @escaping Completion) {
         submit(bytes:64 * 1024, completion:completion) { native in

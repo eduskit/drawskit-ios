@@ -7,6 +7,7 @@ public enum DrawsKitConstants {
         public static let DK_AUTH_EXPIRED = "DK_AUTH_EXPIRED"
         public static let DK_WARNING = "DK_WARNING"
         public static let DK_SYNCDATA = "DK_SYNCDATA"
+        public static let DK_SYNC_OBSERVATION = "DK_SYNC_OBSERVATION"
         public static let DK_HISTROYDATA_SYNCCOMPLETED = "DK_HISTROYDATA_SYNCCOMPLETED"
         public static let DK_OPERATE_CANUNDO_STATUS_CHANGED = "DK_OPERATE_CANUNDO_STATUS_CHANGED"
         public static let DK_OPERATE_CANREDO_STATUS_CHANGED = "DK_OPERATE_CANREDO_STATUS_CHANGED"

@@ -95,6 +95,13 @@ final class DrawsKitEngine {
             }
         },
         onError: { [weak self] url, reason in
+            DispatchQueue.main.async {
+                guard let self, !self.destroyed else { return }
+                let visibleUrl = CoursewareRead.getCoursewareLayer(self.coursewareStatusFrame())?.string("image_url")
+                if visibleUrl == nil || visibleUrl?.isEmpty == true || visibleUrl == url {
+                    self.coursewareLoading?.hide()
+                }
+            }
             self?.emit(DrawsKitConstants.EVENT.DK_WARNING, [[
                 "code": DrawsKitConstants.WarningCode.DRAWSKIT_WARNING_ASSET_LOAD_FAILED,
                 "message": "\(reason) (\(url))",
@@ -275,7 +282,9 @@ final class DrawsKitEngine {
     }
     private func ensureMediaProgramExecutor() -> MediaProgramPlayerExecutor {
         if let executor = mediaProgramExecutor { return executor }
-        let executor = MediaProgramPlayerExecutor()
+        let executor = MediaProgramPlayerExecutor(authHeaders: { [weak self] url in
+            self?.roomApiClient?.authorizedHeaders(for: url) ?? [:]
+        })
         mediaProgramExecutor = executor; mediaProgramStateWake = false
         executor.onPresentation = { [weak self, weak executor] in
             guard let self, let executor, self.mediaProgramExecutor === executor else { return }
@@ -365,7 +374,7 @@ final class DrawsKitEngine {
         engineCallbackQueue.async { [weak self] in
             let event = json.utf8.count <= 1024 * 1024 ? JSONCodec.parseObject(json) : nil
             let type = event?["type"] as? String
-            let allowed = ["configure_program", "configure_room_program", "bind_program", "presentation_time", "program", "room_program", "background_playback", "program_playback_output", "program_audio_output"]
+            let allowed = ["configure_program", "configure_room_program", "bind_program", "presentation_time", "program", "room_program", "command_receipt", "background_playback", "program_playback_output", "program_audio_output"]
             DispatchQueue.main.async { [weak self] in
                 guard let self else { completion(.failure(MediaProgramBridgeError.closed)); return }
                 self.mediaProgramFrameLock.lock(); let current = epoch == self.mediaProgramIngressEpoch; self.mediaProgramFrameLock.unlock()
@@ -539,7 +548,20 @@ final class DrawsKitEngine {
                     let (id,cancellation) = try lease.beginControl()
                     cancellation.install(options.request(["operation":"command","command":command]) { result in
                         lease.endControl(id)
-                        if case let .failure(error) = result { options.onControlError(error) }
+                        switch result {
+                        case let .failure(error): options.onControlError(error)
+                        case let .success(receipt):
+                            guard let event = receipt as? [String:Any], event["type"] as? String == "control" else { return }
+                            apply(["type":"command_receipt","event":event]) { applied in
+                                switch applied {
+                                case let .failure(error): options.onControlError(error)
+                                case let .success(value):
+                                    if (value as? [String:Any])?["ok"] as? Bool != true {
+                                        options.onControlError(MediaProgramBridgeError.invalidEvent)
+                                    }
+                                }
+                            }
+                        }
                     })
                 } catch { options.onControlError(error) }
             }
@@ -2022,7 +2044,10 @@ final class DrawsKitEngine {
             }
         }
         guard !destroyed, session === target else { throw CancellationError() }
-        coursewareLoading?.show(message: "课件加载中…")
+        let firstUrl = payload.pages.first?.url ?? ""
+        if firstUrl.isEmpty || !imageCache.hasDrawable(firstUrl) {
+            coursewareLoading?.scheduleShow(message: "课件加载中…")
+        }
         let accepted: Bool = await withCheckedContinuation { continuation in
             engineCallbackQueue.async {
                 continuation.resume(returning: target.send(json: PlatformEvents.loadCourseware(payload)) == 0)
@@ -2156,13 +2181,9 @@ final class DrawsKitEngine {
     private func loadStaticCourseware(_ payload: CoursewarePayload) -> String {
         currentCoursewareFileId = payload.fileId
         if let first = payload.pages.first {
-            coursewareLoading?.show(message: "课件加载中…")
-            emit(DrawsKitConstants.EVENT.DK_COURSEWARE_STATUS_CHANGED, [[
-                "id": initParams.id,
-                "fileId": payload.fileId,
-                "pageIndex": 0,
-                "status": "loading",
-            ]])
+            if !imageCache.hasDrawable(first.url) {
+                coursewareLoading?.scheduleShow(message: "课件加载中…")
+            }
             kickCoursewarePageLoad(url: first.url, format: first.format, width: first.width, height: first.height)
         }
         send(PlatformEvents.loadCourseware(payload))
@@ -2191,11 +2212,12 @@ final class DrawsKitEngine {
         let vp = lastFrame?.dict("viewport")
         let host = view
         let dpr = CGFloat(ViewportCoords.density(view: host))
+        // UIView.bounds is already in logical points; never divide by dpr again.
         let vpW = (vp?["width"] as? Double).flatMap { $0 > 0 ? CGFloat($0) : nil }
-            ?? host.map { $0.bounds.width / max(dpr, 1) }
+            ?? host.map { $0.bounds.width }
             ?? 0
         let vpH = (vp?["height"] as? Double).flatMap { $0 > 0 ? CGFloat($0) : nil }
-            ?? host.map { $0.bounds.height / max(dpr, 1) }
+            ?? host.map { $0.bounds.height }
             ?? 0
         let boardScale = CGFloat(max(SessionRead.getBoardScale(lastFrame), 1)) / 100
         let full = ImageCache.coursewareRasterSize(
@@ -2229,7 +2251,10 @@ final class DrawsKitEngine {
     private func rememberCommittedCourseware(_ frame: [String: Any]) {
         if (frame["render_message_type"] as? String) == RenderDefaults.renderMessageTransient { return }
         guard let layer = CoursewareRead.getCoursewareLayer(frame),
-              !layer.string("image_url").isEmpty else { return }
+              !layer.string("image_url").isEmpty else {
+            committedCoursewareFrame = nil
+            return
+        }
         committedCoursewareFrame = frame
     }
 
@@ -2277,19 +2302,20 @@ final class DrawsKitEngine {
         let visiblePage = layer?.int("page_index") ?? 0
         let isVisible =
             event.url == layerUrl ||
-            pageIndex == visiblePage ||
-            ((layerUrl == nil || layerUrl?.isEmpty == true) && pageIndex == 0)
+            (pageIndex >= 0 && pageIndex == visiblePage && (layerUrl == nil || layerUrl?.isEmpty == true))
         if event.status == "loading", isVisible {
-            coursewareLoading?.show(message: "课件加载中…（第 \(pageIndex + 1) 步）")
+            coursewareLoading?.scheduleShow(message: "课件加载中…（第 \(max(pageIndex, 0) + 1) 步）")
         } else if event.status == "ready" || event.status == "error" {
-            coursewareLoading?.hide()
+            if isVisible || layerUrl == nil || layerUrl?.isEmpty == true {
+                coursewareLoading?.hide()
+            }
         }
     }
 
     private func pageIndexForUrl(_ url: String, fileId: String, frame: [String: Any]?) -> Int {
-        guard !fileId.isEmpty else { return 0 }
+        guard !fileId.isEmpty else { return -1 }
         let urls = CoursewareRead.getThumbnailImages(frame, fileId: fileId)
-        return urls.firstIndex(of: url) ?? 0
+        return urls.firstIndex(of: url) ?? -1
     }
 
     func addH5File(_ url: String, title: String?) -> String {

@@ -117,10 +117,17 @@ final class MediaProgramPlayerExecutor {
         self?.closed = true; self?.configured = false; self?.stopPlayers(); self?.onError?("media_program_bridge_failed")
     })
 
-    init() {
+    private let authHeaders: (String) -> [String: String]
+    init(authHeaders: @escaping (String) -> [String: String] = { _ in [:] }) {
         precondition(Thread.isMainThread)
+        self.authHeaders = authHeaders
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.sample() }
         self.timer = timer; RunLoop.main.add(timer, forMode: .common)
+    }
+    func prefetch(_ urls: [String]) {
+        precondition(Thread.isMainThread)
+        guard !closed, configured, !urls.isEmpty else { return }
+        bridge.prefetch(urls) { [weak self] result in self?.handleCompletion(result) }
     }
     deinit {
         timer?.invalidate()
@@ -449,6 +456,9 @@ final class MediaProgramPlayerExecutor {
         request.timeoutInterval = PreparedMediaFile.requestTimeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        for (name, value) in authHeaders(urlText) {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         os_log("fetch_range %{public}@ bytes=%lld-%lld", log: mediaProgramLog, type: .info, urlText, start, end)
         let task = fetches.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
@@ -463,10 +473,9 @@ final class MediaProgramPlayerExecutor {
                 } else if status == 200 {
                     total = Int64(body.count)
                 }
-                if transport, transportTry + 1 < PreparedMediaFile.transportTries, file.generation == generation {
+                if transport {
+                    // Refresh URLSession on transport reset; retry scheduling stays solely in Core FetchBook.
                     self.replaceFetchSession()
-                    self.startRange(urlText, command: command, transportTry: transportTry + 1)
-                    return
                 }
                 let accepted = !transport && (status == 200 || status == 206) && !body.isEmpty && (status != 200 || start == 0)
                 os_log(
@@ -545,6 +554,7 @@ final class MediaProgramPlayerExecutor {
             let event: [String: Any] = [
                 "type": "observe", "key": entry.key, "instance": entry.instance,
                 "status": status, "error": status == "error" ? "resource" as Any : NSNull(),
+                "native_error_code": (item.error ?? entry.player.error).map { ($0 as NSError).code as Any } ?? NSNull(),
                 "position_ms": Self.milliseconds(position), "duration_ms": Self.milliseconds(duration),
                 "seekable": item.status == .readyToPlay && !oversized && duration.isFinite && duration > 0,
                 "muted": entry.player.isMuted, "volume": Int((entry.player.volume * 100).rounded()),

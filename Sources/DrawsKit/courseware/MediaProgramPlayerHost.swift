@@ -16,66 +16,118 @@ final class MediaProgramPlayerHost {
         }
     }
     private final class Controls: UIView {
-        let play = UIButton(type: .system), mute = UIButton(type: .system), draw = UIButton(type: .system)
-        let seek = UISlider(), volume = UISlider()
+        let play = UIButton(type: .system)
+        let mute = UIButton(type: .system)
+        let seek = UISlider()
         var state: [String: Any] = [:]
-        var personal: [String: Any] = [:]
+        var docked = false
         var send: (([String: Any]) -> Void)?
+
         override init(frame: CGRect) {
             super.init(frame: frame)
-            backgroundColor = UIColor.black.withAlphaComponent(0.8); layer.cornerRadius = 6; clipsToBounds = true
-            for button in [play, mute, draw] { button.tintColor = .white; addSubview(button) }
-            addSubview(seek); addSubview(volume); volume.minimumValue = 0; volume.maximumValue = 100
-            play.accessibilityIdentifier = "drawskitMediaPlay"; seek.accessibilityIdentifier = "drawskitMediaSeek"
-            mute.accessibilityIdentifier = "drawskitMediaMute"; volume.accessibilityIdentifier = "drawskitMediaVolume"
-            draw.accessibilityIdentifier = "drawskitMediaDraw"
+            backgroundColor = .clear
+            clipsToBounds = true
+            for button in [play, mute] {
+                button.tintColor = .white
+                button.backgroundColor = MediaDefaults.controlScrimColor
+                button.layer.borderWidth = MediaDefaults.controlButtonBorderWidth
+                button.layer.borderColor = UIColor.white.withAlphaComponent(MediaDefaults.controlButtonBorderAlpha).cgColor
+                button.clipsToBounds = true
+                addSubview(button)
+            }
+            seek.minimumValue = 0
+            seek.maximumValue = 1
+            seek.minimumTrackTintColor = .white
+            seek.maximumTrackTintColor = UIColor.white.withAlphaComponent(MediaDefaults.controlButtonBorderAlpha)
+            seek.thumbTintColor = .white
+            addSubview(seek)
+            play.accessibilityIdentifier = "drawskitMediaPlay"
+            mute.accessibilityIdentifier = "drawskitMediaMute"
+            seek.accessibilityIdentifier = "drawskitMediaSeek"
+            seek.accessibilityLabel = "播放进度"
             play.addTarget(self, action: #selector(playPressed), for: .touchUpInside)
             mute.addTarget(self, action: #selector(mutePressed), for: .touchUpInside)
-            draw.addTarget(self, action: #selector(drawPressed), for: .touchUpInside)
             seek.addTarget(self, action: #selector(seekChanged), for: [.touchUpInside, .touchUpOutside])
-            volume.addTarget(self, action: #selector(volumeChanged), for: [.touchUpInside, .touchUpOutside])
             seek.addTarget(self, action: #selector(cancelSliders), for: .touchCancel)
-            volume.addTarget(self, action: #selector(cancelSliders), for: .touchCancel)
         }
+
         required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            let result = super.hitTest(point, with: event)
+            return result === self && !docked ? nil : result
+        }
+
         override func layoutSubviews() {
             super.layoutSubviews()
             let w = bounds.width
-            play.frame = CGRect(x: 2,y: 2,width: 48,height: 32)
-            draw.frame = CGRect(x: max(50,w-152),y: 2,width: 48,height: 32)
-            mute.frame = CGRect(x: max(50,w-102),y: 2,width: 42,height: 32)
-            volume.frame = CGRect(x: max(92,w-60),y: 2,width: 56,height: 32)
-            seek.frame = CGRect(x: 54,y: 2,width: max(0,w-210),height: 32)
-            seek.isHidden = w < 270; volume.isHidden = w < 190; draw.isHidden = w < 240 || (state["source"] as? [String: Any])?["kind"] as? String != "video"
+            let h = bounds.height
+            let seekHeight = min(MediaDefaults.controlSeekHeight, h)
+            seek.frame = CGRect(x: 0, y: max(0, h - seekHeight), width: w, height: seekHeight)
+            if docked {
+                backgroundColor = MediaDefaults.controlDockColor
+                layer.cornerRadius = MediaDefaults.controlDockCornerRadius
+                let buttonSize = MediaDefaults.controlDockButtonSize
+                let inset = MediaDefaults.controlDockButtonInset
+                play.frame = CGRect(x: (w - buttonSize) * 0.5, y: inset, width: buttonSize, height: buttonSize)
+                mute.frame = CGRect(x: max(0, w - buttonSize - inset), y: inset, width: buttonSize, height: buttonSize)
+            } else {
+                backgroundColor = .clear
+                layer.cornerRadius = 0
+                let playSize = MediaDefaults.controlPlayButtonSize
+                let muteSize = MediaDefaults.controlMuteButtonSize
+                let muteInset = MediaDefaults.controlMuteInset
+                play.frame = CGRect(x: (w - playSize) * 0.5, y: (h - playSize) * 0.5, width: playSize, height: playSize)
+                mute.frame = CGRect(x: max(0, w - muteSize - muteInset), y: muteInset, width: muteSize, height: muteSize)
+            }
+            play.layer.cornerRadius = play.bounds.height * 0.5
+            mute.layer.cornerRadius = mute.bounds.height * 0.5
         }
-        func update(_ state: [String: Any], personal: [String: Any]) {
-            self.state = state; self.personal = personal
+
+        func update(_ state: [String: Any], docked: Bool) {
+            self.state = state
+            self.docked = docked
             let status = state["status"] as? String ?? "loading"
             let canControl = state["can_control"] as? Bool ?? false
-            let bound = personal["desired"] is [String: Any]
-            mute.isEnabled = !personal.isEmpty; volume.isEnabled = !personal.isEmpty
-            play.setTitle(status == "error" ? "Retry" : status == "ended" ? "Replay" : status == "playing" ? "Pause" : "Play", for: .normal)
-            play.isEnabled = status == "error" || (canControl && bound && status != "loading")
-            mute.setTitle((personal["local_muted"] as? Bool ?? state["muted"] as? Bool ?? false) ? "Unmute" : "Mute", for: .normal)
-            draw.setTitle(state["video_draw_enabled"] as? Bool == true ? "Watch" : "Draw", for: .normal)
-            draw.isEnabled = canControl && bound
-            if !volume.isTracking { volume.value = (personal["local_volume"] as? NSNumber ?? state["volume"] as? NSNumber)?.floatValue ?? 100 }
-            seek.isEnabled = canControl && bound && state["seekable"] as? Bool == true
+            let playing = status == "playing"
+            let muted = state["muted"] as? Bool ?? false
+            let playConfig = UIImage.SymbolConfiguration(pointSize: MediaDefaults.controlPlaySymbolSize, weight: .semibold)
+            let muteConfig = UIImage.SymbolConfiguration(pointSize: MediaDefaults.controlMuteSymbolSize, weight: .semibold)
+            play.setImage(UIImage(systemName: playing ? "pause.fill" : "play.fill", withConfiguration: playConfig), for: .normal)
+            play.accessibilityLabel = playing ? "暂停" : "播放"
+            play.isEnabled = canControl
+            mute.setImage(UIImage(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", withConfiguration: muteConfig), for: .normal)
+            mute.accessibilityLabel = muted ? "取消静音" : "静音"
+            mute.isEnabled = canControl
+            let duration = (state["duration_ms"] as? NSNumber)?.doubleValue ?? 0
+            seek.isEnabled = canControl && (state["seekable"] as? Bool == true) && duration > 0
             if !seek.isTracking {
-                let duration = (state["duration_ms"] as? NSNumber)?.doubleValue ?? 0
                 seek.value = duration > 0 ? Float(((state["position_ms"] as? NSNumber)?.doubleValue ?? 0) / duration) : 0
             }
             setNeedsLayout()
         }
-        @objc private func playPressed() { send?(["action": state["status"] as? String == "error" ? "retry" : state["status"] as? String == "ended" ? "replay" : state["status"] as? String == "playing" ? "pause" : "play"]) }
-        @objc private func mutePressed() { send?(["action":"mute","muted":!(personal["local_muted"] as? Bool ?? state["muted"] as? Bool ?? false)]) }
-        @objc private func drawPressed() { send?(["action":"video_draw","enabled":!(state["video_draw_enabled"] as? Bool ?? false)]) }
-        @objc private func seekChanged() { send?(["action":"seek","position_ms":Int(((state["duration_ms"] as? NSNumber)?.doubleValue ?? 0) * Double(seek.value))]) }
-        @objc private func volumeChanged() { send?(["action":"volume","volume":Int(volume.value.rounded())]) }
+
+        @objc private func playPressed() {
+            let status = state["status"] as? String ?? "loading"
+            let action = status == "error" ? MediaDefaults.actionRetry
+                : status == "playing" ? MediaDefaults.syncActionPause
+                : MediaDefaults.syncActionPlay
+            send?(["action": action])
+        }
+
+        @objc private func mutePressed() {
+            let muted = state["muted"] as? Bool ?? false
+            send?(["action": MediaDefaults.actionMute, "muted": !muted])
+        }
+
+        @objc private func seekChanged() {
+            let duration = (state["duration_ms"] as? NSNumber)?.doubleValue ?? 0
+            send?(["action": MediaDefaults.syncActionSeek, "position_ms": Int(duration * Double(seek.value))])
+        }
+
         @objc private func cancelSliders() {
             let duration = (state["duration_ms"] as? NSNumber)?.doubleValue ?? 0
-            seek.value = duration > 0 ? Float(((state["position_ms"] as? NSNumber)?.doubleValue ?? 0)/duration) : 0
-            volume.value = (personal["local_volume"] as? NSNumber ?? state["volume"] as? NSNumber)?.floatValue ?? 100
+            seek.value = duration > 0 ? Float(((state["position_ms"] as? NSNumber)?.doubleValue ?? 0) / duration) : 0
         }
     }
     let executor: MediaProgramPlayerExecutor
@@ -173,12 +225,9 @@ final class MediaProgramPlayerHost {
         for key in Set(surfaces.keys).union(bars.keys).union(shields.keys) where !keep.contains(key) {
             surfaces.removeValue(forKey:key)?.removeFromSuperview(); bars.removeValue(forKey:key)?.removeFromSuperview(); shields.removeValue(forKey:key)?.removeFromSuperview()
         }
-        let preferences = Dictionary(uniqueKeysWithValues: executor.programs.compactMap { program -> (String,[String: Any])? in
-            guard let key = program["key"] as? String else { return nil }; return (key,program)
-        })
         for state in executor.states {
             guard let source = state["source"] as? [String: Any], let key = source["key"] as? String else { continue }
-            if source["kind"] as? String == "video" {
+            if source["kind"] as? String == MediaDefaults.kindVideo {
                 let surface = surfaces[key] ?? Surface(); surfaces[key] = surface
                 if surface.superview == nil { underlay.addSubview(surface) }
                 surface.backgroundColor = .clear
@@ -193,13 +242,13 @@ final class MediaProgramPlayerHost {
             let docked = source["rect"] == nil || source["rect"] is NSNull || source["global"] as? Bool == true
             let parent: UIView = docked ? audioDock : overlay
             if bar.superview !== parent { parent.addSubview(bar) }
-            bar.update(state, personal: preferences[key] ?? [:])
+            bar.update(state, docked: docked)
             bar.send = { [weak self, weak bar] action in
                 guard let self, let instance = (bar?.state["instance"] as? NSNumber)?.uint64Value else { return }
                 self.executor.control(key:key, instance:instance, action:action)
             }
             bar.isHidden = state["controls"] as? Bool != true
-            if source["kind"] as? String == "video", state["video_draw_enabled"] as? Bool != true {
+            if source["kind"] as? String == MediaDefaults.kindVideo, state["video_draw_enabled"] as? Bool != true {
                 let shield = shields[key] ?? UIButton(type:.custom); shields[key] = shield
                 if shield.superview == nil { overlay.insertSubview(shield,at:0) }
             } else { shields.removeValue(forKey:key)?.removeFromSuperview() }
@@ -211,11 +260,10 @@ final class MediaProgramPlayerHost {
     private func publishVideoExposure() {
         guard !stopped else { return }
         let ready = surfaces.values.contains { $0.playerLayer.isReadyForDisplay && $0.playerLayer.player?.currentItem != nil }
-        let exposed = ready || (videoExposed && surfaces.values.contains { $0.playerLayer.player?.currentItem != nil })
-        view?.setNativeMediaActive(exposed)
-        guard exposed != videoExposed else { return }
-        videoExposed = exposed
-        onVideoPresented?(exposed)
+        view?.setNativeMediaActive(ready)
+        guard ready != videoExposed else { return }
+        videoExposed = ready
+        onVideoPresented?(ready)
     }
     func noteDisplayedViewport(_ size: CGSize) {
         precondition(Thread.isMainThread)
@@ -234,9 +282,16 @@ final class MediaProgramPlayerHost {
             let source = state["source"] as? [String: Any] ?? [:]
             return (source["rect"] == nil || source["rect"] is NSNull || source["global"] as? Bool == true) && state["controls"] as? Bool == true
         }.count
-        let dockHeight = min(CGFloat(dockCount)*38, root.bounds.height*0.35)
-        audioDock.frame = CGRect(x:8,y:max(0,root.bounds.height-root.safeAreaInsets.bottom-dockHeight),width:max(0,root.bounds.width-16),height:dockHeight)
-        audioDock.contentSize = CGSize(width:audioDock.bounds.width,height:CGFloat(dockCount)*38)
+        let dockStep = MediaDefaults.controlDockRowHeight + MediaDefaults.controlDockRowSpacing
+        let dockHeight = min(CGFloat(dockCount) * dockStep, root.bounds.height * MediaDefaults.controlDockMaxHeightRatio)
+        let dockInset = MediaDefaults.controlDockHorizontalInset
+        audioDock.frame = CGRect(
+            x: dockInset,
+            y: max(0, root.bounds.height - root.safeAreaInsets.bottom - dockHeight),
+            width: max(0, root.bounds.width - dockInset * 2),
+            height: dockHeight
+        )
+        audioDock.contentSize = CGSize(width: audioDock.bounds.width, height: CGFloat(dockCount) * dockStep)
         audioDock.isHidden = dockCount == 0
         var dock = CGFloat.zero
         for state in executor.states {
@@ -257,11 +312,11 @@ final class MediaProgramPlayerHost {
                 rect = view.convert(placed, to: overlay)
             } else { rect = nil }
             surfaces[key]?.frame = rect ?? .zero; shields[key]?.frame = rect ?? .zero
-            if let rect, source["global"] as? Bool != true {
-                bars[key]?.frame = CGRect(x:rect.minX,y:max(rect.minY,rect.maxY-36),width:rect.width,height:36)
+            if let rect, rect.width > 0, rect.height > 0, source["global"] as? Bool != true {
+                bars[key]?.frame = rect
             } else {
-                bars[key]?.frame = CGRect(x:0,y:dock,width:audioDock.bounds.width,height:36)
-                if state["controls"] as? Bool == true { dock += 38 }
+                bars[key]?.frame = CGRect(x: 0, y: dock, width: audioDock.bounds.width, height: MediaDefaults.controlDockRowHeight)
+                if state["controls"] as? Bool == true { dock += dockStep }
             }
         }
     }

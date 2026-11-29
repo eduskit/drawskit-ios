@@ -37,8 +37,8 @@ final class ImageCache {
     static let coursewareRasterPreviewMaxEdge: CGFloat = 1024
     static let coursewareRasterDprCap: CGFloat = 3
     static let coursewareRerasterDebounceMs: TimeInterval = 0.18
-    private static let bitmapLruLimit = 16
-    private static let svgBytesLruLimit = 32
+    private static let bitmapLruLimit = 48
+    private static let svgBytesLruLimit = 96
     private static let fetchRequestTimeout: TimeInterval =
         TimeInterval(SyncPolicy.coursewareRefreshHttpTimeoutMs) / 1_000
 
@@ -136,8 +136,34 @@ final class ImageCache {
     ) -> UIImage? {
         if let full = get(url, width: fullW, height: fullH) { return full }
         if let covering = findCovering(url, minW: fullW, minH: fullH) { return covering }
-        if allowPreview { return get(url, width: previewW, height: previewH) }
+        if allowPreview {
+            if let preview = get(url, width: previewW, height: previewH) { return preview }
+            return findLargestValid(url)
+        }
         return nil
+    }
+
+    func hasDrawable(_ url: String) -> Bool {
+        guard !url.isEmpty else { return false }
+        return stateQueue.sync {
+            if cache[url] != nil { return true }
+            let prefix = "\(url)#"
+            return cache.keys.contains { $0.hasPrefix(prefix) }
+        }
+    }
+
+    private func findLargestValid(_ url: String) -> UIImage? {
+        stateQueue.sync {
+            let prefix = "\(url)#"
+            return cache
+                .filter { $0.key == url || $0.key.hasPrefix(prefix) }
+                .map(\.value)
+                .max { lhs, rhs in
+                    let (lw, lh) = Self.pixelSize(lhs)
+                    let (rw, rh) = Self.pixelSize(rhs)
+                    return lw * lh < rw * rh
+                }
+        }
     }
 
     func hasSharp(_ url: String, fullW: UInt32, fullH: UInt32) -> Bool {
