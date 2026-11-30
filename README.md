@@ -20,7 +20,7 @@ dependencies: [
 SPM 从 `https://sdk.eduskit.com/drawskit/ios/<版本>/binary.zip` 下载多架构 Rust
 XCFramework，并使用 `Package.swift` 中的 checksum 校验。完整手动集成包仍可从
 `https://sdk.eduskit.com/drawskit/ios/<版本>/sdk.zip` 下载。构建命令为
-`pnpm release:pack ios`。详见 [SDK 发布流程](https://github.com/eduskit/drawskit/blob/c67a1c4224bf1fe69e902f22ebf77473662e3203/docs/releasing.md)。
+`pnpm release:pack ios`。详见 [SDK 发布流程](https://github.com/eduskit/drawskit/blob/f65992e5afb6105a0a9a70accda5f2ce95e0f6d2/docs/releasing.md)。
 
 ## 快速上手
 
