@@ -55,7 +55,7 @@ final class SyncCoordinator {
     private let exportWorkspace: (() -> [String: Any]?)?
     private let importWorkspace: (([String: Any]) -> Void)?
     private let log: OperationLogger?
-    private let prefetchCoursewarePage: ((String, String) -> Void)?
+    private let prefetchCoursewarePage: ((String, String, Double, Double) -> Void)?
     private var outboxHydrated = false
     private var localCheckpointSeq: Int64 = 0
     private var prefetchWorkItems: [DispatchWorkItem] = []
@@ -100,7 +100,7 @@ final class SyncCoordinator {
         exportWorkspace: (() -> [String: Any]?)? = nil,
         importWorkspace: (([String: Any]) -> Void)? = nil,
         log: OperationLogger? = nil,
-        prefetchCoursewarePage: ((String, String) -> Void)? = nil
+        prefetchCoursewarePage: ((String, String, Double, Double) -> Void)? = nil
     ) throws {
         self.roomId = roomId
         self.clientId = clientId
@@ -992,7 +992,7 @@ final class SyncCoordinator {
             return nextState
         }
         if plan.prefetchFirstPage, let first = plan.firstPage {
-            prefetchFirstPage(url: first.url, format: first.format)
+            prefetchFirstPage(url: first.url, format: first.format, width: first.width, height: first.height)
         }
         return nextState
     }
@@ -1004,10 +1004,10 @@ final class SyncCoordinator {
         return RoomBootstrapPayload(workspace: workspace, checkpointSeq: checkpoint, tail: tail)
     }
 
-    private func prefetchFirstPage(url: String, format: String) {
+    private func prefetchFirstPage(url: String, format: String, width: Double, height: Double) {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        prefetchCoursewarePage?(trimmed, format)
+        prefetchCoursewarePage?(trimmed, format, width, height)
     }
 
     private func bootstrapDict(_ state: RoomBootstrapPayload) -> [String: Any] {

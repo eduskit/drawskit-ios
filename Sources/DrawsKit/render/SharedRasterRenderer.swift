@@ -661,7 +661,13 @@ final class SharedRasterRenderer {
         CoursewareBitmapDraw.image(cgImage, in: rect, context: context)
         if isSvg {
             if sharp {
-                prefetchNeighborPages(frame: frame, layer: layer, full: full, preview: preview)
+                prefetchNeighborPages(
+                    frame: frame,
+                    layer: layer,
+                    viewportWidth: viewportWidth,
+                    viewportHeight: viewportHeight,
+                    boardScale: boardScale
+                )
             } else if reraster != .deferred {
                 imageCache.loadCoursewareProgressive(
                     url: url,
@@ -724,32 +730,46 @@ final class SharedRasterRenderer {
     private func prefetchNeighborPages(
         frame: [String: Any],
         layer: [String: Any],
-        full: CoursewareRasterSize,
-        preview: CoursewareRasterSize
+        viewportWidth: CGFloat,
+        viewportHeight: CGFloat,
+        boardScale: CGFloat
     ) {
         guard preloadDepth > 0 else { return }
         let fileId = layer.string("resource_id")
         guard !fileId.isEmpty else { return }
         let urls = CoursewareRead.getThumbnailImages(frame, fileId: fileId)
         guard !urls.isEmpty else { return }
+        let widths = CoursewareRead.getPageWidths(frame, fileId: fileId)
+        let heights = CoursewareRead.getPageHeights(frame, fileId: fileId)
         let index = layer.int("page_index")
         let current = layer.string("image_url")
-        var neighbors: [String] = []
+        var targets: [ImageCache.PrefetchTarget] = []
         for neighborIndex in coursewareNeighborIndexes(pageCount: urls.count, current: index, depth: preloadDepth) {
             guard urls.indices.contains(neighborIndex) else { continue }
             let neighbor = urls[neighborIndex]
-            if !neighbor.isEmpty && neighbor != current {
-                neighbors.append(neighbor)
-            }
+            guard !neighbor.isEmpty, neighbor != current else { continue }
+            let pageW = neighborIndex < widths.count ? CGFloat(widths[neighborIndex]) : 0
+            let pageH = neighborIndex < heights.count ? CGFloat(heights[neighborIndex]) : 0
+            let preview: CoursewareRasterSize? = (pageW > 0 && pageH > 0)
+                ? ImageCache.coursewareRasterSize(
+                    pageWidth: pageW,
+                    pageHeight: pageH,
+                    viewportWidth: viewportWidth,
+                    viewportHeight: viewportHeight,
+                    deviceScale: coursewareDeviceScale,
+                    boardScale: boardScale,
+                    maxEdge: ImageCache.coursewareRasterPreviewMaxEdge
+                )
+                : nil
+            targets.append(
+                ImageCache.PrefetchTarget(
+                    url: neighbor,
+                    previewW: preview?.width ?? 0,
+                    previewH: preview?.height ?? 0
+                )
+            )
         }
-        imageCache.prefetchCoursewarePages(
-            neighborUrls: neighbors,
-            fullW: full.width,
-            fullH: full.height,
-            previewW: preview.width,
-            previewH: preview.height,
-            capped: full.capped
-        )
+        imageCache.prefetchCoursewarePages(targets)
     }
 
     private func drawImageShape(in context: CGContext, shape: [String: Any]) {

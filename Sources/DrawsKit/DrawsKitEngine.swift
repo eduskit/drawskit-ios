@@ -957,13 +957,13 @@ final class DrawsKitEngine {
                 })
             },
             log: operationLogger,
-            prefetchCoursewarePage: { [weak self] url, format in
+            prefetchCoursewarePage: { [weak self] url, format, width, height in
                 guard let self else { return }
                 let layerUrl = CoursewareRead.getCoursewareLayer(self.lastFrame)?.string("image_url")
                 if let layerUrl, !layerUrl.isEmpty {
                     self.imageCache.forgetAssetFailure(layerUrl)
                 }
-                self.kickCoursewarePageLoad(url: url, format: format)
+                self.kickCoursewarePageLoad(url: url, format: format, width: width, height: height)
             }
         )
         send(PlatformEvents.simple("surface_created"))
@@ -2207,6 +2207,10 @@ final class DrawsKitEngine {
         let isSvg = format == "svg" || url.localizedCaseInsensitiveContains(".svg")
         if !isSvg {
             imageCache.load(url, svg: false, notifyStatus: true)
+            return
+        }
+        if width <= 0 || height <= 0 {
+            imageCache.prefetchSvgBytes(url)
             return
         }
         let vp = lastFrame?.dict("viewport")

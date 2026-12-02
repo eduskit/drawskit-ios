@@ -97,10 +97,13 @@ final class NativeRoomSessionDriver {
             perform(["operation":"open", "supports_rate":supportsRate], completion:completion)
         }
     }
-    func step(completion: @escaping Completion) {
+    /// Optional remote program delta is forwarded verbatim; Core owns epoch/session/gap policy.
+    func step(delta: [String: Any]? = nil, completion: @escaping Completion) {
         worker.async { [self] in
             guard let identity, !isRetiring, !settled else { completion(.failure(Self.error("media_driver_not_open"))); return }
-            perform(["operation":"step", "driver_id":identity], completion:completion)
+            var request: Reply = ["operation":"step", "driver_id":identity]
+            if let delta { request["delta"] = delta }
+            perform(request, completion:completion)
         }
     }
     private func perform(_ request: Reply, completion: @escaping Completion) {

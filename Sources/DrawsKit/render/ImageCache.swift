@@ -138,7 +138,7 @@ final class ImageCache {
         if let covering = findCovering(url, minW: fullW, minH: fullH) { return covering }
         if allowPreview {
             if let preview = get(url, width: previewW, height: previewH) { return preview }
-            return findLargestValid(url)
+            return findLargestValid(url, targetW: fullW, targetH: fullH)
         }
         return nil
     }
@@ -152,12 +152,17 @@ final class ImageCache {
         }
     }
 
-    private func findLargestValid(_ url: String) -> UIImage? {
+    private func findLargestValid(_ url: String, targetW: UInt32 = 0, targetH: UInt32 = 0) -> UIImage? {
         stateQueue.sync {
             let prefix = "\(url)#"
             return cache
                 .filter { $0.key == url || $0.key.hasPrefix(prefix) }
                 .map(\.value)
+                .filter { image in
+                    guard targetW > 0, targetH > 0 else { return true }
+                    let (width, height) = Self.pixelSize(image)
+                    return Self.sameRasterAspect(bitmapW: width, bitmapH: height, targetW: targetW, targetH: targetH)
+                }
                 .max { lhs, rhs in
                     let (lw, lh) = Self.pixelSize(lhs)
                     let (rw, rh) = Self.pixelSize(rhs)
@@ -360,27 +365,29 @@ final class ImageCache {
         }
     }
 
-    func prefetchCoursewarePages(
-        neighborUrls: [String],
-        fullW: UInt32,
-        fullH: UInt32,
-        previewW: UInt32,
-        previewH: UInt32,
-        capped: Bool = false
-    ) {
+    struct PrefetchTarget {
+        let url: String
+        let previewW: UInt32
+        let previewH: UInt32
+    }
+
+    func prefetchCoursewarePages(_ targets: [PrefetchTarget]) {
         var priority = 2
-        for neighbor in neighborUrls where !neighbor.isEmpty {
-            // Neighbors only need a fast first-paint raster. Full-size work is
-            // scheduled if/when the page becomes visible.
-            load(
-                neighbor,
-                svg: true,
-                width: previewW,
-                height: previewH,
-                priority: priority,
-                quality: "preview",
-                notifyStatus: false
-            )
+        for target in targets where !target.url.isEmpty {
+            // Bytes first; a preview raster is scheduled only with this page's
+            // own paired size — never reuse another page's aspect ratio.
+            prefetchSvgBytes(target.url)
+            if target.previewW > 0 && target.previewH > 0 {
+                load(
+                    target.url,
+                    svg: true,
+                    width: target.previewW,
+                    height: target.previewH,
+                    priority: priority,
+                    quality: "preview",
+                    notifyStatus: false
+                )
+            }
             priority += 1
         }
     }
@@ -429,13 +436,30 @@ final class ImageCache {
         }
     }
 
+    /// Relative aspect slack. 16:9 versus 4:3 is outside it; rounding of one page is inside it.
+    static let rasterAspectTolerance: Double = 0.02
+
+    static func sameRasterAspect(
+        bitmapW: UInt32,
+        bitmapH: UInt32,
+        targetW: UInt32,
+        targetH: UInt32
+    ) -> Bool {
+        guard bitmapW > 0, bitmapH > 0, targetW > 0, targetH > 0 else { return false }
+        let bitmapAspect = Double(bitmapW) / Double(bitmapH)
+        let targetAspect = Double(targetW) / Double(targetH)
+        return abs(bitmapAspect - targetAspect) <= targetAspect * rasterAspectTolerance
+    }
+
     static func isSharpEnough(
         bitmapW: UInt32,
         bitmapH: UInt32,
         targetW: UInt32,
         targetH: UInt32
     ) -> Bool {
-        bitmapW + 1 >= targetW && bitmapH + 1 >= targetH
+        bitmapW + 1 >= targetW
+            && bitmapH + 1 >= targetH
+            && sameRasterAspect(bitmapW: bitmapW, bitmapH: bitmapH, targetW: targetW, targetH: targetH)
     }
 
     /// Device-pixel size for a fitted page.

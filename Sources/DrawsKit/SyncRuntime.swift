@@ -212,6 +212,8 @@ enum SyncPolicy {
         let url: String
         let format: String
         let pageIndex: Int
+        let width: Double
+        let height: Double
     }
 
     struct CoursewareAssetRefreshPlan {
@@ -247,7 +249,9 @@ enum SyncPolicy {
                     fileId: firstRaw?["file_id"] as? String ?? "",
                     url: url,
                     format: firstRaw?["format"] as? String ?? "",
-                    pageIndex: (firstRaw?["page_index"] as? NSNumber)?.intValue ?? 0
+                    pageIndex: (firstRaw?["page_index"] as? NSNumber)?.intValue ?? 0,
+                    width: (firstRaw?["width"] as? NSNumber)?.doubleValue ?? 0,
+                    height: (firstRaw?["height"] as? NSNumber)?.doubleValue ?? 0
                 )
             }
             return CoursewareAssetRefreshPlan(

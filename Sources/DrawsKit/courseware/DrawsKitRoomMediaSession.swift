@@ -61,7 +61,9 @@ public final class DrawsKitRoomMediaSession {
     /// Local hidden playback and output permission; completion contains the Core-verified receipt.
     public func setPlaybackAllowed(requestId: String, allowed: Bool,
         completion: @escaping (Result<[String:Any],Error>) -> Void) { playback(requestId, allowed, completion) }
-    public func step(completion: @escaping (Result<[String:Any],Error>) -> Void) { driver.step(completion:completion) }
+    /// Host presentation tick; pass a full remote program delta when EduSDK delivered one.
+    public func step(delta: [String: Any]? = nil,
+        completion: @escaping (Result<[String:Any],Error>) -> Void) { driver.step(delta:delta, completion:completion) }
     public func close(completion: @escaping (Result<[String:Any],Error>) -> Void) { driver.close(completion:completion) }
 }
 

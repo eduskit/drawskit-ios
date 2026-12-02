@@ -244,9 +244,27 @@ enum CoursewareRead {
             .compactMap { $0 as? String } ?? []
     }
 
+    static func getPageWidths(_ frame: [String: Any]?, fileId: String) -> [UInt32] {
+        numberList(getCoursewareFile(frame, fileId: fileId)?["page_widths"])
+    }
+
+    static func getPageHeights(_ frame: [String: Any]?, fileId: String) -> [UInt32] {
+        numberList(getCoursewareFile(frame, fileId: fileId)?["page_heights"])
+    }
+
     static func getPPTRemarks(_ frame: [String: Any]?, fileId: String) -> [String] {
         let workspace = (frame?["session"] as? [String: Any])?["workspace"] as? [String: Any]
         let remarks = workspace?["board_remarks"] as? [String: Any]
         return getFileBoardList(frame, fileId: fileId).map { remarks?[$0] as? String ?? "" }
+    }
+
+    private static func numberList(_ value: Any?) -> [UInt32] {
+        guard let values = value as? [Any] else { return [] }
+        return values.map { entry in
+            if let number = entry as? NSNumber {
+                return UInt32(max(0, number.doubleValue.rounded()))
+            }
+            return 0
+        }
     }
 }
