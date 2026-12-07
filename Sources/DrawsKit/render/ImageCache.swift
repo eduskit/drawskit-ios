@@ -46,6 +46,9 @@ final class ImageCache {
     private let onError: (String, String) -> Void
     private let onWaitingForSignedUrl: (String) -> Void
     private let onCoursewareStatus: (CoursewareStatusEvent) -> Void
+    private let onPageLoad: (String, String, String, String) -> Void
+    private let previewImages = NSHashTable<UIImage>.weakObjects()
+    private var lastLookup: String?
     private let onPerformance: (CoursewarePerformanceEvent) -> Void
     private let authHeaders: (String) -> [String: String]
     private var cache: [String: UIImage] = [:]
@@ -99,20 +102,29 @@ final class ImageCache {
         }
     }
 
+    private let previewsEnabled: Bool
+    private let store: CoursewareStore?
+    private var originalTarget: (url: String, width: UInt32, height: UInt32)?
     private var jobOrder = 0
 
     init(
+        previewsEnabled: Bool = true,
+        store: CoursewareStore? = nil,
         onLoaded: @escaping (String) -> Void,
         onError: @escaping (String, String) -> Void = { _, _ in },
         onWaitingForSignedUrl: @escaping (String) -> Void = { _ in },
         onCoursewareStatus: @escaping (CoursewareStatusEvent) -> Void = { _ in },
+        onPageLoad: @escaping (String, String, String, String) -> Void = { _, _, _, _ in },
         onPerformance: @escaping (CoursewarePerformanceEvent) -> Void = { _ in },
         authHeaders: @escaping (String) -> [String: String] = { _ in [:] }
     ) {
+        self.previewsEnabled = previewsEnabled
+        self.store = store
         self.onLoaded = onLoaded
         self.onError = onError
         self.onWaitingForSignedUrl = onWaitingForSignedUrl
         self.onCoursewareStatus = onCoursewareStatus
+        self.onPageLoad = onPageLoad
         self.onPerformance = onPerformance
         self.authHeaders = authHeaders
     }
@@ -134,13 +146,37 @@ final class ImageCache {
         previewH: UInt32,
         allowPreview: Bool = true
     ) -> UIImage? {
-        if let full = get(url, width: fullW, height: fullH) { return full }
-        if let covering = findCovering(url, minW: fullW, minH: fullH) { return covering }
-        if allowPreview {
-            if let preview = get(url, width: previewW, height: previewH) { return preview }
-            return findLargestValid(url, targetW: fullW, targetH: fullH)
+        let image = get(url, width: fullW, height: fullH) ?? findCovering(url, minW: fullW, minH: fullH)
+            ?? (allowPreview ? get(url, width: previewW, height: previewH) ?? findLargestValid(url, targetW: fullW, targetH: fullH) : nil)
+        let variant: String? = stateQueue.sync {
+            defer { lastLookup = url }
+            guard lastLookup != url, let image else { return nil }
+            return previewImages.contains(image) ? "preview" : "original"
         }
-        return nil
+        if let variant { onPageLoad(url, variant, "memory", "ready") }
+        return image
+    }
+
+    private var bytePrefetch = Set<String>()
+    func preloadStates(_ urls: [String]) -> [String] {
+        stateQueue.sync {
+            func collect(_ keys: [String]) -> Set<String> {
+                var result = Set(keys)
+                for key in keys {
+                    if let size = key.range(of: "#[0-9]+x[0-9]+$", options: .regularExpression) {
+                        result.insert(String(key[..<size.lowerBound]))
+                    }
+                }
+                return result
+            }
+            let ready = collect(Array(cache.keys)).union(svgBytes.keys)
+            let pending = collect(Array(loading)).union(bytePrefetch)
+            return urls.map { url in
+                if failedUrls[url] != nil { return "error" }
+                if ready.contains(url) { return "ready" }
+                return pending.contains(url) ? "loading" : "idle"
+            }
+        }
     }
 
     func hasDrawable(_ url: String) -> Bool {
@@ -244,22 +280,30 @@ final class ImageCache {
             queue.async { [weak self] in
                 guard let self else { return }
                 defer { self.stateQueue.sync { _ = self.loading.remove(key) } }
+                var source = remote.isFileURL ? "file" : "network"
                 let data: Data
                 do {
-                    data = try self.fetchData(remote)
+                    if let hash = StepAssets(remote)?.original, let store = self.store {
+                        data = try store.load(hash, source: { source = $0 }) { try self.fetchData(remote) }
+                    } else {
+                        data = try self.fetchData(remote)
+                    }
                 } catch {
                     if self.rememberRefreshWait(url, error: error, notifyStatus: true) { return }
                     let reason = error.localizedDescription
+                    self.onPageLoad(url, "original", source, "failed")
                     self.rememberTerminalFailure(url, reason: reason)
                     self.report(url, reason)
                     self.emitError(url, reason)
                     return
                 }
                 guard let image = UIImage(data: data) else {
+                    self.onPageLoad(url, "original", source, "failed")
                     self.report(url, "image could not be decoded")
                     return
                 }
                 self.stateQueue.sync { self.setBitmap(key, image) }
+                self.onPageLoad(url, "original", source, "ready")
                 DispatchQueue.main.async { self.onLoaded(url) }
             }
             return
@@ -294,11 +338,15 @@ final class ImageCache {
         previewW: UInt32,
         previewH: UInt32,
         priority: Int = 0,
-        capped: Bool = false
+        capped: Bool = false,
+        upgrade: Bool = false
     ) {
         if stateQueue.sync(execute: { failedUrls[url] != nil }) { return }
         let notify = priority == 0
-        if notify { promoteVisiblePage(url) }
+        if notify {
+            stateQueue.sync { originalTarget = (url, fullW, fullH) }
+            promoteVisiblePage(url)
+        }
         let fullQuality = capped ? "capped" : "full"
         if hasSharp(url, fullW: fullW, fullH: fullH) {
             if notify { emitReady(url, quality: fullQuality) }
@@ -308,6 +356,10 @@ final class ImageCache {
             if let prev = readyQuality[url], prev == "full" || prev == "capped" {
                 readyQuality.removeValue(forKey: url)
             }
+        }
+        if previewsEnabled, !upgrade, let remote = URL(string: url), StepAssets(remote)?.previewURL != nil {
+            load(url, svg: true, width: previewW, height: previewH, priority: priority, quality: "preview", notifyStatus: notify)
+            return
         }
         let sameSize = fullW == previewW && fullH == previewH
         let hasPreview = get(url, width: previewW, height: previewH) != nil
@@ -346,21 +398,31 @@ final class ImageCache {
     }
 
     func prefetchSvgBytes(_ url: String) {
-        guard SyncPolicy.coursewareAssetUrlHasAccessCredential(url) else { return }
+        if previewsEnabled, let remote = URL(string: url), StepAssets(remote)?.previewURL != nil { return }
+        guard SyncPolicy.coursewareAssetUrlHasAccessCredential(url),
+              stateQueue.sync(execute: { bytePrefetch.insert(url).inserted }) else { return }
         queue.async { [weak self] in
             guard let self else { return }
+            defer { _ = self.stateQueue.sync { self.bytePrefetch.remove(url) } }
             let cached: Bool = self.stateQueue.sync {
                 self.svgBytes[url] != nil || self.failedUrls[url] != nil
             }
             if cached { return }
             guard let remote = URL(string: url) else { return }
+            var source = remote.isFileURL ? "file" : "network"
             let data: Data
             do {
-                data = try self.fetchData(remote)
+                if let hash = StepAssets(remote)?.original, let store = self.store {
+                    data = try store.load(hash, source: { source = $0 }) { try self.fetchData(remote) }
+                } else {
+                    data = try self.fetchData(remote)
+                }
             } catch {
                 self.rememberTerminalFailure(url, reason: error.localizedDescription)
+                self.onPageLoad(url, "original", source, "prefetch_failed")
                 return
             }
+            self.onPageLoad(url, "original", source, "prefetched")
             self.stateQueue.sync { self.setSvgBytes(url, data) }
         }
     }
@@ -535,18 +597,43 @@ final class ImageCache {
             return
         }
 
+        let assets = StepAssets(remote)
+        let remoteSource = remote.isFileURL ? "file" : "network"
+        var source = remoteSource
+        let memory = stateQueue.sync { svgBytes[job.url] }
+        if memory != nil { source = "memory" }
+        let local = memory ?? store?.read(assets?.original, source: { source = $0 })
+        if previewsEnabled, local == nil, job.quality == "preview", let hash = assets?.previewHash, let url = assets?.previewURL {
+            do {
+                let bytes = try store?.load(hash, source: { source = $0 }) { try fetchData(url) } ?? fetchData(url)
+                if let image = UIImage(data: bytes) {
+                    stateQueue.sync { setBitmap(job.key, image); previewImages.add(image) }
+                    onPageLoad(job.url, "preview", source, "ready")
+                    if notify() { emitReady(job.url, quality: "preview") }
+                    DispatchQueue.main.async { self.onLoaded(job.url) }
+                    return
+                }
+            } catch { /* Continue with the original below. */ }
+            onPageLoad(job.url, "preview", source, "try_original")
+            source = remoteSource
+        }
         let data: Data
-        if let cached = stateQueue.sync(execute: { svgBytes[job.url] }) {
+        if let cached = local {
             data = cached
         } else {
             do {
                 let startedAt = CFAbsoluteTimeGetCurrent()
-                let fetched = try fetchData(remote)
+                let fetched: Data
+                if let hash = assets?.original, let store {
+                    fetched = try store.load(hash, source: { source = $0 }) { try fetchData(remote) }
+                } else { fetched = try fetchData(remote) }
                 data = fetched
                 stateQueue.sync { setSvgBytes(job.url, fetched) }
                 emitPerformance(job, phase: "fetch", startedAt: startedAt)
             } catch {
-                if rememberRefreshWait(job.url, error: error, notifyStatus: notify()) { return }
+                if job.quality != "preview", assets?.previewURL != nil, hasDrawable(job.url) { onPageLoad(job.url, "original", source, "keep_preview"); return }
+                if rememberRefreshWait(job.url, error: error, notifyStatus: notify()) { onPageLoad(job.url, "original", source, "await_refresh"); return }
+                onPageLoad(job.url, "original", source, "failed")
                 let reason = error.localizedDescription
                 rememberTerminalFailure(job.url, reason: reason)
                 report(job.url, reason)
@@ -556,7 +643,10 @@ final class ImageCache {
         }
 
         let rasterStartedAt = CFAbsoluteTimeGetCurrent()
-        guard let png = NativeEngine.rasterizeCoursewareSvg(data, width: job.width, height: job.height) else {
+        let target = stateQueue.sync { assets?.previewURL != nil && originalTarget?.url == job.url ? originalTarget : nil }
+        guard let png = NativeEngine.rasterizeCoursewareSvg(data, width: target?.width ?? job.width, height: target?.height ?? job.height) else {
+            if job.quality != "preview", assets?.previewURL != nil, hasDrawable(job.url) { onPageLoad(job.url, "original", source, "keep_preview"); return }
+            onPageLoad(job.url, "original", source, "failed")
             report(job.url, "page is not renderable SVG")
             if notify() { emitError(job.url, "page is not renderable SVG") }
             return
@@ -564,12 +654,14 @@ final class ImageCache {
         emitPerformance(job, phase: "raster", startedAt: rasterStartedAt)
         let decodeStartedAt = CFAbsoluteTimeGetCurrent()
         guard let image = UIImage(data: png) else {
+            onPageLoad(job.url, "original", source, "failed")
             report(job.url, "image could not be decoded")
             if notify() { emitError(job.url, "image could not be decoded") }
             return
         }
         emitPerformance(job, phase: "decode", startedAt: decodeStartedAt)
         stateQueue.sync { setBitmap(job.key, image) }
+        onPageLoad(job.url, "original", source, "ready")
         if notify() { emitReady(job.url, quality: job.quality) }
         DispatchQueue.main.async { self.onLoaded(job.url) }
     }

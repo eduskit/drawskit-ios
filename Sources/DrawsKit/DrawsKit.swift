@@ -3,7 +3,7 @@ import UIKit
 
 /// DrawsKit 互动白板 SDK（iOS）— 公开 API 薄封装，业务逻辑在 Rust 引擎。
 public final class DrawsKit {
-    public static let SDK_VERSION = "0.3.0"
+    public static let SDK_VERSION = "0.3.1"
 
     public static let EVENT = DrawsKitConstants.EVENT.self
     public static let ToolType = DrawsKitConstants.ToolType.self
@@ -140,6 +140,7 @@ public final class DrawsKit {
     public func gotoBoard(_ boardId: String) { engine.gotoBoard(boardId) }
     public func nextBoard() { engine.nextBoard() }
     public func prevBoard() { engine.prevBoard() }
+    public func getBoardTabs() -> [SharedBoardTab] { engine.getBoardTabs() }
     public func getBoardList() -> [String] { engine.getBoardList() }
     public func getCurrentBoard() -> String { engine.getCurrentBoard() }
     public func getBoardRatio() -> String { engine.getBoardRatio() }
@@ -162,6 +163,7 @@ public final class DrawsKit {
         engine.addImagesFile(urls, title: title)
     }
     public func addH5File(_ url: String, _ title: String? = nil) -> String { engine.addH5File(url, title: title) }
+    public func getCoursewarePreloadStates(_ fileId: String) -> [String] { engine.getCoursewarePreloadStates(fileId) }
     public func getThumbnailImages(_ fileId: String) -> [String] { engine.getThumbnailImages(fileId) }
     public func getCoursewarePageCount() -> Int { engine.getCoursewarePageCount() }
     public func getCoursewarePageIndex() -> Int { engine.getCoursewarePageIndex() }
@@ -415,4 +417,11 @@ public final class DrawsKit {
     private static func todo(_ method: String) {
         print("[DrawsKit] TODO: \(method)")
     }
+}
+
+public struct SharedBoardTab: Equatable, Identifiable {
+    public let boardId: String
+    public let fileId: String?
+    public let title: String?
+    public var id: String { fileId.map { "f:" + $0 } ?? "b:" + boardId }
 }

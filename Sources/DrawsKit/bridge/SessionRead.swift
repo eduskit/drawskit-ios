@@ -136,6 +136,13 @@ enum SessionRead {
         )
     }
 
+    static func getBoardTabs(_ frame: [String: Any]?) -> [SharedBoardTab] {
+        guard let tabs = workspace(frame)?["tabs"] as? [[String: Any]] else { return [] }
+        return tabs.compactMap { tab in
+            guard let id = tab["board_id"] as? String else { return nil }
+            return SharedBoardTab(boardId: id, fileId: tab["file_id"] as? String, title: tab["title"] as? String)
+        }
+    }
     static func getBoardList(_ frame: [String: Any]?) -> [String] {
         if let ws = workspace(frame), let arr = ws["board_ids"] as? [Any] {
             return arr.compactMap { $0 as? String }

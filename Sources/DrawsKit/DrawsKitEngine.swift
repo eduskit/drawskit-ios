@@ -86,6 +86,10 @@ final class DrawsKitEngine {
     let operationLogger: OperationLogger
 
     private lazy var imageCache = ImageCache(
+        previewsEnabled: initParams.config?["coursewarePreviewsEnabled"] as? Bool ?? true,
+        store: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first.map {
+            CoursewareStore(root: $0, app: initParams.appid, user: initParams.userId)
+        },
         onLoaded: { [weak self] url in
             DispatchQueue.main.async {
                 guard let self, let renderer = self.renderer,
@@ -123,6 +127,14 @@ final class DrawsKitEngine {
                 guard let self, !self.destroyed else { return }
                 self.pendingCoursewareStatus.append(event)
                 if self.coursewareFramePublished { self.drainCoursewareStatus() }
+            }
+        },
+        onPageLoad: { [weak self] url, variant, source, outcome in
+            DispatchQueue.main.async {
+                guard let self, !self.destroyed else { return }
+                let (file, index) = self.resolvePage(url)
+                if index >= 0 { self.emit("DK_COURSEWARE_PAGE_LOAD", [["file_id": file, "page_index": index,
+                    "variant": variant, "source": source, "outcome": outcome]]) }
             }
         },
         onPerformance: { [weak self] event in
@@ -1956,7 +1968,7 @@ final class DrawsKitEngine {
 
     func addBoard(options: Any?) -> String {
         let opts = options as? [String: Any]
-        let boardId = "board-\(Int(Date().timeIntervalSince1970 * 1000))"
+        let boardId = "board-\(UUID().uuidString)"
         send(PlatformEvents.withType(PlatformEventType.addBoard) { payload in
             payload["board_id"] = boardId
             payload["switch_to"] = opts?["needSwitch"] as? Bool ?? true
@@ -1989,6 +2001,7 @@ final class DrawsKitEngine {
         send(PlatformEvents.withType(PlatformEventType.prevBoard) { $0["timestamp"] = Int(Date().timeIntervalSince1970 * 1000) })
     }
 
+    func getBoardTabs() -> [SharedBoardTab] { SessionRead.getBoardTabs(lastFrame) }
     func getBoardList() -> [String] { SessionRead.getBoardList(lastFrame) }
     func getCurrentBoard() -> String { SessionRead.getCurrentBoard(lastFrame) }
     func getBoardRatio() -> String { SessionRead.getBoardRatio(lastFrame) }
@@ -2272,18 +2285,32 @@ final class DrawsKitEngine {
         for event in events { handleCoursewareStatus(event) }
     }
 
+    private func resolvePage(_ url: String) -> (String, Int) {
+        let frame = coursewareStatusFrame()
+        let layer = CoursewareRead.getCoursewareLayer(frame)
+        var fileId = layer?.string("resource_id").isEmpty == false
+            ? layer!.string("resource_id")
+            : (currentCoursewareFileId ?? "")
+        var pageIndex: Int = {
+            if layer?.string("image_url") == url {
+                return layer?.int("page_index") ?? 0
+            }
+            return pageIndexForUrl(url, fileId: fileId, frame: frame)
+        }()
+        if pageIndex < 0 {
+            for file in CoursewareRead.getCoursewareFiles(frame) {
+                let candidate = file.string("file_id")
+                let index = pageIndexForUrl(url, fileId: candidate, frame: frame)
+                if index >= 0 { fileId = candidate; pageIndex = index; break }
+            }
+        }
+        return (fileId, pageIndex)
+    }
+
     private func handleCoursewareStatus(_ event: CoursewareStatusEvent) {
         let frame = coursewareStatusFrame()
         let layer = CoursewareRead.getCoursewareLayer(frame)
-        let fileId = layer?.string("resource_id").isEmpty == false
-            ? layer!.string("resource_id")
-            : (currentCoursewareFileId ?? "")
-        let pageIndex: Int = {
-            if layer?.string("image_url") == event.url {
-                return layer?.int("page_index") ?? 0
-            }
-            return pageIndexForUrl(event.url, fileId: fileId, frame: frame)
-        }()
+        let (fileId, pageIndex) = resolvePage(event.url)
         emit(
             DrawsKitConstants.EVENT.DK_COURSEWARE_STATUS_CHANGED,
             [[
@@ -2349,6 +2376,7 @@ final class DrawsKitEngine {
         return payload.fileId
     }
 
+    func getCoursewarePreloadStates(_ fileId: String) -> [String] { imageCache.preloadStates(getThumbnailImages(fileId)) }
     func getThumbnailImages(_ fileId: String) -> [String] {
         CoursewareRead.getThumbnailImages(lastFrame, fileId: fileId)
     }

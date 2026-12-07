@@ -715,7 +715,7 @@ final class SharedRasterRenderer {
                 previewW: job.preview.width,
                 previewH: job.preview.height,
                 priority: 0,
-                capped: job.full.capped
+                capped: job.full.capped, upgrade: true
             )
         }
         rerasterWorkItem = work
