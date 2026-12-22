@@ -52,6 +52,7 @@ final class SharedRasterRenderer {
         let bounds: CGRect
         let displayScale: CGFloat
     }
+    private(set) var presentedWebResource: String?
     private var preparedPacket: RenderPacket?
     private var transientPacket: RenderPacket?
     private let vectorRasterQueue = DispatchQueue(label: "io.drawskit.vector-raster", qos: .userInitiated)
@@ -364,6 +365,7 @@ final class SharedRasterRenderer {
             return
         }
         guard let compiled = context.makeImage() else { return }
+        let webResource = CoursewareRead.hasWebViewCourseware(frame) ? CoursewareRead.getCurrentFileId(frame) : nil
         lastPublishedHadCourseware = !coursewareUrl.isEmpty
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -371,6 +373,7 @@ final class SharedRasterRenderer {
             let stillActive = !self.destroyed && generation == self.currentVectorRasterGeneration()
             self.prepareLock.unlock()
             guard stillActive else { return }
+            self.presentedWebResource = webResource
             self.preparedPacket = RenderPacket(
                 generation: generation,
                 image: compiled,
@@ -396,6 +399,9 @@ final class SharedRasterRenderer {
     }
 
     /// Logical viewport of the bitmap currently on screen. Committed packet first.
+    var hasCommittedPacket: Bool { preparedPacket != nil }
+    var presentationImages: [CGImage] { [preparedPacket?.image, transientPacket?.image].compactMap { $0 } }
+
     func displayedLogicalViewport() -> CGSize? {
         let packet = preparedPacket ?? transientPacket
         guard let packet, packet.bounds.width > 0, packet.bounds.height > 0 else { return nil }

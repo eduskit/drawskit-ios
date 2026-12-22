@@ -13,7 +13,22 @@ final class CoursewareHost: NSObject {
     private let bridgeName = "DrawsKitBridge"
 
     private var coursewareUrl: String?
-    private var coursewareResourceId: String?
+    private(set) var coursewareResourceId: String?
+    private var navigation: WKNavigation?
+    private var retryOnActivation: NSObjectProtocol?
+    private(set) var loadingPage = false
+    private(set) var pictureSource: WebCoursewareFrames?
+    var onPictureSourceChanged: (() -> Void)?
+
+    private func replacePictureSource(_ source: WebCoursewareFrames?) {
+        if let retryOnActivation {
+            NotificationCenter.default.removeObserver(retryOnActivation)
+            self.retryOnActivation = nil
+        }
+        pictureSource?.stop()
+        pictureSource = source
+        onPictureSourceChanged?()
+    }
 
     init(
         boardRoot: UIView,
@@ -39,7 +54,7 @@ final class CoursewareHost: NSObject {
         webView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = false
         webView.isUserInteractionEnabled = false
-        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
         super.init()
 
@@ -48,6 +63,7 @@ final class CoursewareHost: NSObject {
 
         boardRoot.clipsToBounds = true
         boardRoot.insertSubview(transformHost, belowSubview: drawsKitView)
+        webView.frame = transformHost.bounds
         transformHost.addSubview(webView)
 
         NSLayoutConstraint.activate([
@@ -55,14 +71,12 @@ final class CoursewareHost: NSObject {
             transformHost.trailingAnchor.constraint(equalTo: boardRoot.trailingAnchor),
             transformHost.topAnchor.constraint(equalTo: boardRoot.topAnchor),
             transformHost.bottomAnchor.constraint(equalTo: boardRoot.bottomAnchor),
-            webView.leadingAnchor.constraint(equalTo: transformHost.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: transformHost.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: transformHost.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: transformHost.bottomAnchor),
         ])
     }
 
     func sync(_ frame: [String: Any]?) {
+        // An ink-only packet has no courseware layer and must not unload H5.
+        guard frame?.string("render_message_type") != RenderDefaults.renderMessageTransient else { return }
         let cw = CoursewareRead.getCoursewareLayer(frame)
         let viewport = frame?.dict("viewport")
 
@@ -74,7 +88,9 @@ final class CoursewareHost: NSObject {
                     coursewareUrl = url
                     coursewareResourceId = resourceId
                     onCoursewareStatus(resourceId, "loading", url)
-                    loadCoursewareUrl(url)
+                    navigation = loadCoursewareUrl(url)
+                    loadingPage = navigation != nil
+                    replacePictureSource(nil)
                 }
                 transformHost.isHidden = false
                 drawsKitView?.setWebViewCoursewareActive(true)
@@ -89,6 +105,9 @@ final class CoursewareHost: NSObject {
     }
 
     func destroy() {
+        navigation = nil
+        onPictureSourceChanged = nil
+        replacePictureSource(nil)
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: bridgeName)
         transformHost.removeFromSuperview()
@@ -96,15 +115,19 @@ final class CoursewareHost: NSObject {
     }
 
     private func hideCourseware() {
+        guard coursewareResourceId != nil else { return }
+        navigation = nil
+        loadingPage = false
         coursewareUrl = nil
         coursewareResourceId = nil
         transformHost.isHidden = true
         webView.stopLoading()
         webView.loadHTMLString("", baseURL: nil)
         drawsKitView?.setWebViewCoursewareActive(false)
+        replacePictureSource(nil)
     }
 
-    private func loadCoursewareUrl(_ url: String) {
+    private func loadCoursewareUrl(_ url: String) -> WKNavigation? {
         if url.lowercased().hasPrefix("data:text/html") {
             if let comma = url.firstIndex(of: ",") {
                 let header = String(url[..<comma])
@@ -117,13 +140,13 @@ final class CoursewareHost: NSObject {
                 } else {
                     html = body.removingPercentEncoding ?? body
                 }
-                webView.loadHTMLString(html, baseURL: nil)
-                return
+                return webView.loadHTMLString(html, baseURL: nil)
             }
         }
         if let remote = URL(string: url) {
-            webView.load(URLRequest(url: remote))
+            return webView.load(URLRequest(url: remote))
         }
+        return nil
     }
 
     private func applyViewport(_ viewport: [String: Any]?) {
@@ -143,20 +166,62 @@ final class CoursewareHost: NSObject {
 }
 
 extension CoursewareHost: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard coursewareResourceId != nil, webView === self.webView, navigation != nil else { return }
+        // Also handle navigation initiated by the courseware itself.
+        if self.navigation !== navigation, !loadingPage {
+            self.navigation = navigation
+            loadingPage = true
+            replacePictureSource(nil)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard let rid = coursewareResourceId, let loadedUrl = coursewareUrl else { return }
+        guard let navigation, navigation === self.navigation,
+              let rid = coursewareResourceId, let loadedUrl = coursewareUrl else { return }
+        loadingPage = false
+        installPictureSource()
         onCoursewareStatus(rid, "ready", loadedUrl)
         send(PlatformEvents.coursewareReady(resourceId: rid))
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        guard let rid = coursewareResourceId, let loadedUrl = coursewareUrl else { return }
+    private func installPictureSource() {
+        guard let board = drawsKitView, let navigation else { return }
+        let source = WebCoursewareFrames(webView: webView, container: transformHost, board: board)
+        source.onFailure = { [weak self, weak source, weak navigation] in
+            guard let self, self.pictureSource === source else { return }
+            self.replacePictureSource(nil)
+            // Retry a suspended WebKit process only on a later activation,
+            // never by reloading the lesson or reopening a dismissed window.
+            self.retryOnActivation = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self, weak navigation] _ in
+                guard let self, let navigation, self.navigation === navigation else { return }
+                self.installPictureSource()
+            }
+        }
+        replacePictureSource(source)
+    }
+
+    private func failNavigation(_ navigation: WKNavigation?) {
+        guard let navigation, navigation === self.navigation,
+              let rid = coursewareResourceId, let loadedUrl = coursewareUrl else { return }
+        self.navigation = nil
+        loadingPage = false
+        replacePictureSource(nil)
         onCoursewareStatus(rid, "error", loadedUrl)
     }
 
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failNavigation(navigation)
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard let rid = coursewareResourceId, let loadedUrl = coursewareUrl else { return }
-        onCoursewareStatus(rid, "error", loadedUrl)
+        failNavigation(navigation)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        failNavigation(navigation)
     }
 }
 

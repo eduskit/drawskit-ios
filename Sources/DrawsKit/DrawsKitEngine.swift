@@ -199,7 +199,9 @@ final class DrawsKitEngine {
             preloadDepth: preloadDepth
         )
         renderer?.onPresentedPacket = { [weak self] size in
-            self?.mediaProgramHost?.noteDisplayedViewport(size)
+            guard let self else { return }
+            self.mediaProgramHost?.noteDisplayedViewport(size)
+            self.refreshPictureInPictureSource()
         }
         drawsKitView.bindEngine(self)
         if let auth = initParams.config?["authConfig"] as? [String: Any] {
@@ -246,6 +248,7 @@ final class DrawsKitEngine {
     }
 
     private func recreateCoursewareHost(boardRoot: UIView?, drawsKitView: DrawsKitView) {
+        if coursewareHost?.coursewareResourceId != nil { invalidatePictureInPicture() }
         coursewareHost?.destroy()
         coursewareHost = nil
         mediaHost?.destroy()
@@ -271,6 +274,7 @@ final class DrawsKitEngine {
                 )
             }
         )
+        coursewareHost?.onPictureSourceChanged = { [weak self] in self?.refreshPictureInPictureSource() }
         installMediaProgramHost(root: boardRoot, view: drawsKitView)
         if mediaProgramSelected { return }
         mediaHost = MediaHost(boardRoot: boardRoot, drawsKitView: drawsKitView)
@@ -322,6 +326,7 @@ final class DrawsKitEngine {
         DispatchQueue.main.async { [weak self, weak executor] in
             guard let self, let executor, self.mediaProgramExecutor === executor else { return }
             self.mediaProgramStateWake = false; self.mediaProgramHost?.refresh()
+            self.refreshPictureInPicture()
             self.emit(DrawsKitConstants.EVENT.DK_MEDIA_PROGRAM_STATE, [self.mediaProgramState()])
         }
     }
@@ -676,6 +681,7 @@ final class DrawsKitEngine {
     func detachView(onlyIfView expected: DrawsKitView? = nil) {
         guard !destroyed, let current = view else { return }
         if let expected, current !== expected { return }
+        invalidatePictureInPicture()
         closeTextOverlay()
         coursewareHost?.destroy()
         coursewareHost = nil
@@ -1230,6 +1236,74 @@ final class DrawsKitEngine {
         }
     }
 
+    private(set) var hasPictureInPictureFrame = false
+    private weak var pictureInPicture: PictureInPictureSurface?
+    private var pageTransition: DispatchWorkItem?
+    private static let pageTransitionTimeout = DispatchTimeInterval.seconds(3)
+
+    private func refreshPictureInPictureSource() {
+        let resource = coursewareHost?.coursewareResourceId
+        let available = !destroyed && renderer?.hasCommittedPacket == true &&
+            renderer?.presentedWebResource == resource &&
+            (resource == nil || coursewareHost?.pictureSource != nil)
+        // A different courseware layer and its committed ink packet can
+        // arrive in either order. Never show the old layer under new ink.
+        if !available, let output = pictureInPicture,
+           coursewareHost?.loadingPage == true || renderer?.presentedWebResource != resource {
+            if pageTransition == nil {
+                output.clearFrames()
+                let timeout = DispatchWorkItem { [weak self, weak output] in
+                    guard let self, let output, self.pictureInPicture === output else { return }
+                    self.invalidatePictureInPicture()
+                }
+                pageTransition = timeout
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.pageTransitionTimeout, execute: timeout)
+            }
+            return
+        }
+        pageTransition?.cancel()
+        pageTransition = nil
+        if available != hasPictureInPictureFrame {
+            hasPictureInPictureFrame = available
+            if !available { stopPictureInPicture() }
+            view?.notifyPictureInPictureAvailability()
+        }
+        if available { refreshPictureInPicture() }
+    }
+
+    func makePictureInPictureSurface() -> UIView? {
+        guard !destroyed, hasPictureInPictureFrame else { return nil }
+        stopPictureInPicture()
+        let output = PictureInPictureSurface()
+        pictureInPicture = output
+        output.onStop = { [weak self] in
+            self?.pageTransition?.cancel()
+            self?.pageTransition = nil
+            self?.pictureInPicture = nil
+            self?.mediaProgramHost?.pictureInPictureVisible(false)
+        }
+        output.onVideoFrame = { [weak self] ready in
+            self?.mediaProgramHost?.pictureInPictureVideoReady(ready)
+        }
+        mediaProgramHost?.pictureInPictureVisible(true)
+        refreshPictureInPicture()
+        return output
+    }
+
+    private func invalidatePictureInPicture() {
+        stopPictureInPicture()
+        hasPictureInPictureFrame = false
+        view?.notifyPictureInPictureAvailability()
+    }
+
+    func stopPictureInPicture() { pictureInPicture?.stop() }
+
+    private func refreshPictureInPicture() {
+        guard pageTransition == nil, let output = pictureInPicture, let renderer, let viewport = renderer.displayedLogicalViewport() else { return }
+        output.setWebSource(coursewareHost?.pictureSource)
+        output.update(packets: renderer.presentationImages, viewport: viewport, executor: mediaProgramExecutor)
+    }
+
     func render(in context: CGContext) {
         guard let renderer, let frame = lastFrame else { return }
         renderer.render(in: context)
@@ -1378,6 +1452,10 @@ final class DrawsKitEngine {
         retireMediaProgramIngress()
         collaborationLock.lock(); suspended = true; collaborationLock.unlock()
         DispatchQueue.main.async { [self] in
+            // A suspended session requires a new bootstrap. Do not let a
+            // queued packet re-arm output after its media consumers retire.
+            renderer?.onPresentedPacket = nil
+            invalidatePictureInPicture()
             setDrawEnable(false)
             imBridge?.destroy(); imBridge = nil
             actionReporter?.destroy(); actionReporter = nil
@@ -1899,6 +1977,7 @@ final class DrawsKitEngine {
 
     func destroy() {
         guard !destroyed else { return }
+        invalidatePictureInPicture()
         retireMediaProgramIngress()
         operationLogger.action("sdk.destroy", phase: "ok", result: "ok")
         destroyed = true

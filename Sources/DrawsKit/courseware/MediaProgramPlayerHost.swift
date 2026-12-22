@@ -152,6 +152,20 @@ final class MediaProgramPlayerHost {
     /// True only after AVPlayerLayer has a picture. The page image stays until then.
     var onVideoPresented: ((Bool) -> Void)?
     private var videoExposed = false
+    private var pipVisible = false
+    private var pipVideoReady = false
+
+    func pictureInPictureVisible(_ visible: Bool) {
+        guard !stopped, visible != pipVisible else { return }
+        pipVisible = visible
+        if !visible { pictureInPictureVideoReady(false) }
+        if !appActive { executor.setSurfaceVisible(visible) }
+    }
+
+    func pictureInPictureVideoReady(_ ready: Bool) {
+        pipVideoReady = ready
+        publishVideoExposure()
+    }
     var surfaceReady: Bool { appActive && !waitingForSources && !stopped && !executor.closed }
 
     init(root: UIView, view: DrawsKitView, executor: MediaProgramPlayerExecutor) {
@@ -167,7 +181,7 @@ final class MediaProgramPlayerHost {
         lifecycleObservers.append(NotificationCenter.default.addObserver(forName:UIApplication.willResignActiveNotification,object:nil,queue:.main) { [weak self] _ in
             guard let self, !self.stopped else { return }
             self.appActive = false; self.attachmentGeneration &+= 1; self.waitingForSources = true
-            self.executor.setSurfaceVisible(false)
+            if !self.pipVisible { self.executor.setSurfaceVisible(false) }
         })
         lifecycleObservers.append(NotificationCenter.default.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main) { [weak self] _ in
             guard let self, !self.stopped else { return }
@@ -179,20 +193,30 @@ final class MediaProgramPlayerHost {
     /// a UI handoff barrier, not proof that the GPU has displayed a frame.
     func sync(frame: [String: Any], json: String, completion: MediaProgramBridge.Completion? = nil) {
         precondition(Thread.isMainThread)
-        guard !stopped, appActive else { completion?(.failure(MediaProgramBridgeError.closed)); return }
+        guard !stopped else { completion?(.failure(MediaProgramBridgeError.closed)); return }
         let viewport = frame["viewport"] as? [String: Any] ?? [:]
         self.viewport = CGSize(width: (viewport["width"] as? NSNumber)?.doubleValue ?? 0, height: (viewport["height"] as? NSNumber)?.doubleValue ?? 0)
         let generation = attachmentGeneration
         executor.syncFrame(json) { [weak self] result in
-            guard let self, !self.stopped, self.appActive, self.attachmentGeneration == generation else {
+            guard let self, !self.stopped else {
                 completion?(.failure(MediaProgramBridgeError.closed)); return
             }
             guard case let .success(reply) = result, reply["ok"] as? Bool == true else { completion?(result); return }
+            // Room uses this receipt for ordered document delivery, even without
+            // a visible surface. Only the UI attachment belongs to this generation.
+            guard self.appActive, self.attachmentGeneration == generation else {
+                completion?(result)
+                return
+            }
             let finish: MediaProgramBridge.Completion = { [weak self] visibility in
-                guard let self, !self.stopped, self.appActive, self.attachmentGeneration == generation else {
+                guard let self, !self.stopped else {
                     completion?(.failure(MediaProgramBridgeError.closed)); return
                 }
                 guard case let .success(policy) = visibility, policy["ok"] as? Bool == true else { completion?(visibility); return }
+                guard self.appActive, self.attachmentGeneration == generation else {
+                    completion?(result)
+                    return
+                }
                 self.waitingForSources = false
                 self.render()
                 completion?(.success(reply))
@@ -259,7 +283,7 @@ final class MediaProgramPlayerHost {
     /// Keep the courseware picture in the slot until a decoded frame is behind it.
     private func publishVideoExposure() {
         guard !stopped else { return }
-        let ready = surfaces.values.contains { $0.playerLayer.isReadyForDisplay && $0.playerLayer.player?.currentItem != nil }
+        let ready = pipVideoReady || surfaces.values.contains { $0.playerLayer.isReadyForDisplay && $0.playerLayer.player?.currentItem != nil }
         view?.setNativeMediaActive(ready)
         guard ready != videoExposed else { return }
         videoExposed = ready

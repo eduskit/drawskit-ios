@@ -4,6 +4,18 @@ import UIKit
 public final class DrawsKitView: UIView {
     private weak var engine: DrawsKitEngine?
     private var pinchLastScale: CGFloat = 1
+    public static let pictureInPictureAvailabilityChanged = Notification.Name("DrawsKitView.pictureInPictureAvailabilityChanged")
+    public var pictureInPictureAvailable: Bool {
+        engine?.hasPictureInPictureFrame == true
+    }
+    public func makePictureInPictureSurface() -> UIView? {
+        guard pictureInPictureAvailable else { return nil }
+        return engine?.makePictureInPictureSurface()
+    }
+    func notifyPictureInPictureAvailability() {
+        NotificationCenter.default.post(name: Self.pictureInPictureAvailabilityChanged, object: self)
+    }
+
     private var webViewCoursewareActive = false
     private var nativeMediaActive = false
 
